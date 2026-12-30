@@ -1462,8 +1462,9 @@ fn follow_drag(workspace: WeakEntity<Workspace>, window: &mut Window) {
 
 /// `animations/human`: enough of a path to tell folders apart.
 fn short_path(dir: &Path) -> String {
-    match dir.parent().map(file_name) {
-        Some(parent) if parent != "/" => format!("{parent}/{}", file_name(dir)),
+    // The top folder, `/` or `C:\`, has no name of its own.
+    match dir.parent().and_then(Path::file_name) {
+        Some(parent) => format!("{}/{}", parent.to_string_lossy(), file_name(dir)),
         _ => file_name(dir),
     }
 }

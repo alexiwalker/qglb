@@ -1,4 +1,5 @@
-//! Bevy without a window, on its own thread, drawing with gpui's wgpu device.
+//! Bevy without a window, on its own thread. It draws with gpui's wgpu device if there is
+//! one, and otherwise opens its own.
 
 use std::{
     sync::{
@@ -16,7 +17,7 @@ use bevy::{
     audio::AudioPlugin,
     camera::{ManualTextureViewHandle, RenderTarget, visibility::RenderLayers},
     gltf::Gltf,
-    log::{Level, LogPlugin},
+    log::LogPlugin,
     prelude::*,
     render::{
         RenderApp, RenderPlugin,
@@ -33,8 +34,12 @@ use gpui_wgpu::{WgpuContext, wgpu};
 
 use crate::{
     animation::{self, ModelAnim, Request},
-    bridge::{Command, Frame, GuestState, MOST_MODELS, Node, NodeKind, Playback, Shared, Snapshot},
+    bridge::{
+        Command, Content, Frame, GuestState, MOST_MODELS, Node, NodeKind, Playback, Shared,
+        Snapshot,
+    },
     camera::{self, OrbitCamera},
+    copy::Fetcher,
     guests::{self, Follower, Guests, Place},
     look::{self, Look, LookPlugin, Pointing},
     model::{self, Helper, Viewer, children},
@@ -57,22 +62,24 @@ impl Engine {
     /// `changed` gets a message whenever `shared` holds something new, and closes
     /// if Bevy stops.
     pub fn start(
-        gpu: &WgpuContext,
+        gpu: Option<&WgpuContext>,
         shared: Arc<Shared>,
         changed: async_channel::Sender<()>,
     ) -> std::io::Result<Self> {
         let (commands, inbox) = channel();
-        let device = (*gpu.device).clone();
-        let creation = RenderCreation::manual(
-            RenderDevice::from(device.clone()),
-            RenderQueue::new((*gpu.queue).clone()),
-            RenderAdapterInfo::new(gpu.adapter.get_info()),
-            RenderAdapter::new(gpu.adapter.clone()),
-            RenderInstance::new(gpu.instance.clone()),
-        );
+        let own_device = gpu.is_none();
+        let creation = gpu.map_or_else(RenderCreation::default, |gpu| {
+            RenderCreation::manual(
+                RenderDevice::from((*gpu.device).clone()),
+                RenderQueue::new((*gpu.queue).clone()),
+                RenderAdapterInfo::new(gpu.adapter.get_info()),
+                RenderAdapter::new(gpu.adapter.clone()),
+                RenderInstance::new(gpu.instance.clone()),
+            )
+        });
         let thread = std::thread::Builder::new()
             .name("bevy".into())
-            .spawn(move || run(creation, device, inbox, shared, changed))?;
+            .spawn(move || run(creation, own_device, inbox, shared, changed))?;
         Ok(Self {
             commands: Some(commands),
             thread: Some(thread),
@@ -121,12 +128,8 @@ fn build(creation: RenderCreation) -> App {
                 unapproved_path_mode: UnapprovedPathMode::Allow,
                 ..default()
             })
-            // Quiet startup: only warnings and errors. `RUST_LOG=info` still overrides this.
-            .set(LogPlugin {
-                level: Level::WARN,
-                filter: "wgpu=error,naga=error".into(),
-                ..default()
-            })
+            // main.rs has set that up already.
+            .disable::<LogPlugin>()
             // gpui owns the window and the event loop.
             .disable::<WinitPlugin>()
             .disable::<TerminalCtrlCHandlerPlugin>()
@@ -183,13 +186,24 @@ fn build(creation: RenderCreation) -> App {
 
 fn run(
     creation: RenderCreation,
-    device: wgpu::Device,
+    own_device: bool,
     inbox: Receiver<Command>,
     shared: Arc<Shared>,
     changed: async_channel::Sender<()>,
 ) {
     let mut app = build(creation);
-    let mut frame: Option<Frame> = None;
+    let device = app.world().resource::<RenderDevice>().wgpu_device().clone();
+    let queue: wgpu::Queue = (**app.world().resource::<RenderQueue>()).clone();
+    if own_device {
+        let gpu = app.world().resource::<RenderAdapterInfo>();
+        eprintln!(
+            "Drawing models with {} ({:?}, {} {})",
+            gpu.name, gpu.backend, gpu.driver, gpu.driver_info
+        );
+    }
+    let mut fetcher: Option<((u32, u32), Fetcher)> = None;
+    let mut backdrop = Default::default();
+    let mut frame: Option<Picture> = None;
     let mut serial = 0;
     let mut last = Snapshot::default();
     let mut awake = SETTLE_FRAMES;
@@ -198,13 +212,13 @@ fn run(
         if awake == 0 {
             // Nothing moves: sleep until the UI wants something.
             let Ok(command) = inbox.recv() else { return };
-            apply(app.world_mut(), command, &device, &mut frame);
+            apply(app.world_mut(), command, &device, &mut frame, &mut backdrop);
             awake = SETTLE_FRAMES;
         }
         loop {
             match inbox.try_recv() {
                 Ok(command) => {
-                    apply(app.world_mut(), command, &device, &mut frame);
+                    apply(app.world_mut(), command, &device, &mut frame, &mut backdrop);
                     awake = SETTLE_FRAMES;
                 }
                 Err(TryRecvError::Empty) => break,
@@ -235,8 +249,32 @@ fn run(
         }
         if let Some(frame) = &mut frame {
             serial += 1;
-            frame.serial = serial;
-            shared.set_frame(frame.clone());
+            let content = if own_device {
+                if fetcher.as_ref().is_none_or(|(size, _)| *size != frame.size) {
+                    let (width, height) = frame.size;
+                    fetcher = Some((frame.size, Fetcher::new(&device, &queue, width, height)));
+                }
+                let (_, fetcher) = fetcher.as_mut().expect("it was just made");
+                match fetcher.fetch(&frame.view, backdrop) {
+                    Ok(pixels) => Content::Copied(pixels),
+                    Err(error) => {
+                        eprintln!("{error:#}");
+                        return;
+                    }
+                }
+            } else {
+                Content::Shared(frame.view.clone())
+            };
+            let old = shared.set_frame(Frame {
+                content,
+                size: frame.size,
+                serial,
+            });
+            if let (Some((_, fetcher)), Some(Content::Copied(pixels))) =
+                (&mut fetcher, old.map(|old| old.content))
+            {
+                fetcher.recycle(pixels);
+            }
         }
         // Full means the UI has yet to handle an earlier message, which will do.
         let _ = changed.try_send(());
@@ -268,13 +306,20 @@ fn is_busy(app: &App, snapshot: &Snapshot) -> bool {
         || (world.resource::<Look>().drawing.spin && viewer.root.is_some())
 }
 
-fn apply(world: &mut World, command: Command, device: &wgpu::Device, frame: &mut Option<Frame>) {
+fn apply(
+    world: &mut World,
+    command: Command,
+    device: &wgpu::Device,
+    frame: &mut Option<Picture>,
+    backdrop: &mut [[f32; 3]; 2],
+) {
     match command {
         Command::Open(path) => {
             world.resource_mut::<ModelAnim>().request = None;
             world.resource_mut::<Viewer>().pending_load = Some(path);
         }
         Command::Resize(width, height) => *frame = Some(resize(world, device, width, height)),
+        Command::Backdrop(colors) => *backdrop = colors,
         Command::Drawing(drawing) => {
             let mut look = world.resource_mut::<Look>();
             look.stale = true;
@@ -363,8 +408,14 @@ fn places(world: &World) -> Vec<usize> {
         .collect()
 }
 
+/// What the camera draws into.
+struct Picture {
+    view: wgpu::TextureView,
+    size: (u32, u32),
+}
+
 /// Points the camera at a new texture, creating the camera the first time.
-fn resize(world: &mut World, device: &wgpu::Device, width: u32, height: u32) -> Frame {
+fn resize(world: &mut World, device: &wgpu::Device, width: u32, height: u32) -> Picture {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("viewport"),
         size: wgpu::Extent3d {
@@ -410,7 +461,7 @@ fn resize(world: &mut World, device: &wgpu::Device, width: u32, height: u32) -> 
     world.resource_mut::<Viewer>().size = UVec2::new(width, height);
     guests::lay_out(world);
 
-    Frame {
+    Picture {
         // gpui works with colours that are already sRGB encoded, so it reads the
         // texture through a view that doesn't decode them.
         view: texture.create_view(&wgpu::TextureViewDescriptor {
@@ -419,7 +470,6 @@ fn resize(world: &mut World, device: &wgpu::Device, width: u32, height: u32) -> 
             ..default()
         }),
         size: (width, height),
-        serial: 0,
     }
 }
 

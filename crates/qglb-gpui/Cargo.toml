@@ -14,6 +14,8 @@ path = "src/main.rs"
 anyhow = "1"
 base64 = "0.22"
 async-channel = "2"
+# Plain paths on Windows, where the standard library returns `\\?\C:\…`.
+dunce = "1"
 bevy.workspace = true
 gltf = { workspace = true, features = ["utils"] }
 image = { version = "0.25", default-features = false }

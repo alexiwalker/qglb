@@ -2,9 +2,13 @@
 //!
 //! Usage: `qglb [path/to/model.glb | path/to/folder]`
 
+// No console next to the window. What would go there goes to a file; see windows.rs.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod animation;
 mod bridge;
 mod camera;
+mod copy;
 mod engine;
 mod guests;
 mod library;
@@ -16,12 +20,14 @@ mod studio;
 mod theme;
 mod ui;
 mod viewport;
+#[cfg(windows)]
+mod windows;
 
 use std::{borrow::Cow, path::PathBuf};
 
 use gpui_kit::{
-    AppContext as _, AssetSource, Bounds, SharedString, TaskExt as _, WindowBounds,
-    WindowDecorations, WindowOptions,
+    AppContext as _, AssetSource, Bounds, SharedString, WindowBounds, WindowDecorations,
+    WindowOptions,
     assets::{Assets, icon_assets},
     component::TitleBar,
     px, size,
@@ -82,7 +88,21 @@ impl AssetSource for AllIcons {
     }
 }
 
+/// Prints warnings and errors of gpui and Bevy. `RUST_LOG=info` shows more.
+fn log() {
+    use bevy::log::tracing_subscriber::{EnvFilter, fmt};
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("warn,wgpu=error,naga=error"));
+    fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .init();
+}
+
 fn main() {
+    #[cfg(windows)]
+    windows::log_to_file();
+    log();
     let arg = std::env::args_os().nth(1).map(PathBuf::from);
     gpui_kit::application()
         .with_assets(AllIcons)
@@ -110,9 +130,18 @@ fn main() {
                 low_power_frame_interval: None,
                 ..Default::default()
             };
-            gpui_kit::open_window(options, cx, move |window, cx| {
+            let window = gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| ui::Workspace::new(arg, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                if let Err(error) = window.await {
+                    let message = format!("Couldn't open the window: {error:#}");
+                    eprintln!("{message}");
+                    #[cfg(windows)]
+                    windows::show_error(&message);
+                    cx.update(|cx| cx.quit());
+                }
             })
-            .detach_and_log_err(cx);
+            .detach();
         });
 }

@@ -97,7 +97,7 @@ pub fn is_model_file(path: &Path) -> bool {
 
 /// Works out the folder and (optionally) the file to open from the command line.
 pub fn resolve_start(arg: PathBuf) -> (PathBuf, Option<PathBuf>) {
-    let path = std::fs::canonicalize(&arg).unwrap_or(arg);
+    let path = dunce::canonicalize(&arg).unwrap_or(arg);
     match path.parent() {
         Some(parent) if !path.is_dir() => (parent.to_path_buf(), Some(path)),
         _ => (path, None),

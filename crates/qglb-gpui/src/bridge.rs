@@ -109,6 +109,8 @@ impl Default for Drawing {
 pub enum Command {
     Open(PathBuf),
     /// The viewport's size in device pixels.
+    /// sRGB colours in the middle of the backdrop and at its edge.
+    Backdrop([[f32; 3]; 2]),
     Resize(u32, u32),
     Drawing(Drawing),
     /// sRGB colours for the floor grid, for outlines, and for bones that differ.
@@ -255,9 +257,18 @@ pub struct GuestState {
     pub error: Option<String>,
 }
 
+/// How a picture gets from Bevy to gpui.
+#[derive(Clone)]
+pub enum Content {
+    /// A texture on the device they share.
+    Shared(wgpu::TextureView),
+    /// Rows of BGRA pixels, backdrop included, for a gpui that has its own device.
+    Copied(Arc<Vec<u8>>),
+}
+
 #[derive(Clone)]
 pub struct Frame {
-    pub view: wgpu::TextureView,
+    pub content: Content,
     pub size: (u32, u32),
     pub serial: u64,
 }
@@ -281,8 +292,9 @@ impl Shared {
         lock(&self.frame).clone()
     }
 
-    pub fn set_frame(&self, frame: Frame) {
-        *lock(&self.frame) = Some(frame);
+    /// Returns the frame before it.
+    pub fn set_frame(&self, frame: Frame) -> Option<Frame> {
+        lock(&self.frame).replace(frame)
     }
 
     pub fn snapshot(&self) -> Arc<Snapshot> {

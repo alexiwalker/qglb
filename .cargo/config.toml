@@ -1,0 +1,7 @@
+# gpui's shaders for Windows, compiled beforehand; see crates/qglb-gpui/windows/README.md.
+[env]
+GPUI_SHADERS_DIR = { value = "crates/qglb-gpui/windows/shaders", relative = true }
+
+# Without this, qglb.exe only starts where Microsoft's C++ runtime is installed.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

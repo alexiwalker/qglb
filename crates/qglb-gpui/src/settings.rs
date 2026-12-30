@@ -89,11 +89,21 @@ impl Default for Settings {
 }
 
 fn file() -> Option<PathBuf> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
+    Some(folder()?.join("settings.json"))
+}
+
+/// Where we keep our own files.
+pub fn folder() -> Option<PathBuf> {
+    let (variable, fallback) = if cfg!(windows) {
+        ("APPDATA", "AppData/Roaming")
+    } else {
+        ("XDG_CONFIG_HOME", ".config")
+    };
+    let config = std::env::var_os(variable)
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
-        .or_else(|| Some(std::env::home_dir()?.join(".config")))?;
-    Some(config.join("qglb").join("settings.json"))
+        .or_else(|| Some(std::env::home_dir()?.join(fallback)))?;
+    Some(config.join("qglb"))
 }
 
 impl Settings {

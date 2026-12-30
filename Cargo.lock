@@ -8201,6 +8201,7 @@ dependencies = [
  "async-channel",
  "base64 0.22.1",
  "bevy",
+ "dunce",
  "gltf",
  "gpui-fast",
  "gpui-fast-platform",
