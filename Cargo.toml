@@ -1,15 +1,19 @@
-[package]
-name = "qglb"
-version = "0.1.0"
-edition = "2024"
+[workspace]
+resolver = "3"
+members = ["crates/qglb", "crates/qglb-gpui"]
+exclude = ["vendor"]
 
-[dependencies]
+[workspace.dependencies]
 bevy = "0.20.1"
-bevy_egui = "0.43.1"
 # Same version bevy_gltf uses; parses glTF JSON for the background animation scan.
 gltf = { version = "1.4.1", default-features = false, features = ["names"] }
 
-# Bevy is slow in debug builds; optimise dependencies but keep our crate fast to compile.
+# gpui opens its GPU device with the lowest limits it can use itself, but Bevy draws on
+# that device as well. The only change is in `create_device`; look for "qglb:".
+[patch.crates-io]
+gpui-fast-wgpu = { path = "vendor/gpui-fast-wgpu" }
+
+# Bevy is slow in debug builds; optimise dependencies but keep our crates fast to compile.
 [profile.dev]
 opt-level = 1
 

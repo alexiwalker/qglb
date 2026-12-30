@@ -1,0 +1,118 @@
+//! What is remembered between runs, in `~/.config/qglb/settings.json`.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{bridge::Drawing, theme::Backdrop};
+
+/// A folder that animations are taken from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Source {
+    pub dir: PathBuf,
+    /// With its subfolders.
+    pub deep: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: String,
+    pub light: bool,
+    pub backdrop: Backdrop,
+
+    /// The opened folders, each the top of a tree.
+    pub roots: Vec<PathBuf>,
+    pub folder: Option<PathBuf>,
+    pub model: Option<PathBuf>,
+    pub pinned: Vec<PathBuf>,
+    pub recent: Vec<PathBuf>,
+    pub sources: Vec<Source>,
+
+    pub deep: bool,
+    pub by_size: bool,
+    pub card: f32,
+    pub poses: bool,
+    pub only_fitting: bool,
+
+    pub show_folders: bool,
+    pub show_clips: bool,
+    pub clips_beside: bool,
+    /// Sizes of the panes that have been dragged, in pixels.
+    pub folders_width: Option<f32>,
+    pub models_width: Option<f32>,
+    pub clips_height: Option<f32>,
+    pub clips_width: Option<f32>,
+
+    pub drawing: Drawing,
+    pub speed: f32,
+    pub looping: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: "Graphite".into(),
+            light: false,
+            backdrop: Backdrop::Theme,
+            roots: Vec::new(),
+            folder: None,
+            model: None,
+            pinned: Vec::new(),
+            recent: Vec::new(),
+            sources: Vec::new(),
+            deep: true,
+            by_size: false,
+            card: 128.,
+            poses: false,
+            only_fitting: true,
+            show_folders: true,
+            show_clips: true,
+            clips_beside: false,
+            folders_width: None,
+            models_width: None,
+            clips_height: None,
+            clips_width: None,
+            drawing: Drawing::default(),
+            speed: 1.,
+            looping: true,
+        }
+    }
+}
+
+fn file() -> Option<PathBuf> {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| Some(std::env::home_dir()?.join(".config")))?;
+    Some(config.join("qglb").join("settings.json"))
+}
+
+impl Settings {
+    pub fn load() -> Self {
+        let Some(text) = file().and_then(|file| std::fs::read_to_string(file).ok()) else {
+            return Self::default();
+        };
+        serde_json::from_str(&text).unwrap_or_else(|error| {
+            eprintln!("Ignoring the saved settings: {error}");
+            Self::default()
+        })
+    }
+
+    pub fn save(&self) {
+        let write = || -> anyhow::Result<()> {
+            let Some(file) = file() else { return Ok(()) };
+            if let Some(dir) = file.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            // Never leave half a file behind.
+            let draft = file.with_extension("json.new");
+            std::fs::write(&draft, serde_json::to_string_pretty(self)?)?;
+            std::fs::rename(draft, file)?;
+            Ok(())
+        };
+        if let Err(error) = write() {
+            eprintln!("Couldn't save the settings: {error}");
+        }
+    }
+}
