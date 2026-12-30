@@ -13,3 +13,6 @@ Set `QGLB_COPY=1` to use the same path on Linux.
 
 `shaders/` holds gpui's shaders, compiled beforehand since Microsoft's compiler only runs on
 Windows. `.cargo/config.toml` points gpui to them. After an update of gpui, run `shaders.sh`.
+
+`qglb.manifest.xml` is a copy of gpui's application manifest, put into the `.exe` by `build.rs`.
+Without it Windows refuses to start the program (`TaskDialogIndirect could not be located`).

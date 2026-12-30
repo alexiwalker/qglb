@@ -41,6 +41,7 @@ impl Workspace {
                         false,
                         cx,
                     )
+                    .in_title_bar()
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         if this.large {
@@ -57,6 +58,7 @@ impl Workspace {
                         .child(icon(IconName::Folder, 16., p.text))
                         .child("Open folder")
                         .tip("Open folder (Ctrl+O)")
+                        .in_title_bar()
                         .on_click(cx.listener(|this, _, window, cx| {
                             cx.stop_propagation();
                             this.ask_for_folder(Purpose::Open, window, cx);
@@ -67,6 +69,7 @@ impl Workspace {
                     switch("deep", "Include subfolders", self.settings.deep, cx)
                         .flex_none()
                         .tip("Show models from every folder inside this one")
+                        .in_title_bar()
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.settings.deep = !this.settings.deep;
@@ -86,6 +89,7 @@ impl Workspace {
                                 self.menu == Some(Menu::Theme),
                                 cx,
                             )
+                            .in_title_bar()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.toggle_menu(Menu::Theme, cx);
@@ -122,6 +126,7 @@ impl Workspace {
                 .when(i == last, |step| step.flex_none())
                 .child(div().truncate().child(name))
                 .tip(tip)
+                .in_title_bar()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.go(dir.clone(), cx);
@@ -175,6 +180,7 @@ impl Workspace {
                     cx,
                 )
                 .size(px(26.))
+                .in_title_bar()
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     this.go_up(cx);
@@ -195,6 +201,7 @@ impl Workspace {
                                 cx,
                             )
                             .size(px(26.))
+                            .in_title_bar()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.toggle_menu(Menu::Subfolders, cx);
@@ -216,6 +223,7 @@ impl Workspace {
                     cx,
                 )
                 .size(px(26.))
+                .in_title_bar()
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
                     this.rescan(cx);
@@ -235,6 +243,7 @@ impl Workspace {
                 )
                 .size(px(26.))
                 .when(pinned, |pin| pin.bg(p.selected))
+                .in_title_bar()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.toggle_pin(pin.clone(), cx);

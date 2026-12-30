@@ -33,7 +33,19 @@ impl Tip for Stateful<Div> {
     }
 }
 
-/// Something to press. In the title bar it must not start moving the window.
+pub trait InTitleBar {
+    /// Needed by everything to press in the title bar. Windows takes presses on the bar
+    /// itself for moving the window, so the button has to cover it.
+    fn in_title_bar(self) -> Self;
+}
+
+impl InTitleBar for Stateful<Div> {
+    fn in_title_bar(self) -> Self {
+        self.occlude()
+    }
+}
+
+/// Something to press. In the title bar it also needs [`InTitleBar::in_title_bar`].
 pub fn press(id: impl Into<ElementId>, cx: &App) -> Stateful<Div> {
     let hover = palette(cx).hover;
     h_flex()

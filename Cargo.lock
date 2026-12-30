@@ -8202,6 +8202,7 @@ dependencies = [
  "base64 0.22.1",
  "bevy",
  "dunce",
+ "embed-resource",
  "gltf",
  "gpui-fast",
  "gpui-fast-platform",

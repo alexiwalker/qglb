@@ -31,3 +31,6 @@ gpui-fast = "=0.1.22"
 # Patched in the workspace's Cargo.toml.
 gpui-fast-wgpu = "=0.1.22"
 gpui-fast-platform = "=0.1.22"
+
+[build-dependencies]
+embed-resource = "3"
