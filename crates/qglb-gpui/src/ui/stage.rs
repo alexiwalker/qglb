@@ -1,21 +1,23 @@
 //! The open model, with what can be done to it, and the playback controls.
 
+use bevy::prelude::Vec2;
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement as _, ScrollDelta, ScrollEvent, StatefulInteractiveElement as _, Styled as _,
-    Window,
+    AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, ScrollDelta, ScrollEvent,
+    StatefulInteractiveElement as _, Styled as _, Window,
     assets::IconName,
     canvas,
     component::{h_flex, v_flex},
     div, fill, point,
     prelude::FluentBuilder as _,
-    px, size,
+    px, relative, size,
 };
 
 use super::{Drag, Menu, Workspace, parts::*};
 use crate::{
-    bridge::{Command, Shade},
+    bridge::{Command, Shade, cells},
     library::stem,
+    theme::Palette,
 };
 
 impl Workspace {
@@ -26,6 +28,7 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let p = palette(cx);
         let viewport = self.viewport.clone();
+        let measured = self.stage_bounds.clone();
         let error = self
             .viewport
             .borrow()
@@ -61,7 +64,18 @@ impl Workspace {
                             this.send(Command::Frame);
                         } else if this.drag.is_none() {
                             this.drag = Some(Drag::Camera(event.button, event.position));
+                            this.pressed = Some(event.position);
                             cx.notify();
+                        }
+                    }))
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
+                        if this.settings.show_rig && this.drag.is_none() {
+                            this.point(Some(event.position));
+                        }
+                    }))
+                    .on_hover(cx.listener(|this, inside: &bool, _, _| {
+                        if !inside {
+                            this.point(None);
                         }
                     }))
                     .on_scroll(cx.listener(|this, event: &ScrollEvent, _, _| {
@@ -73,7 +87,7 @@ impl Workspace {
                     }))
                     .child(
                         canvas(
-                            |_, _, _| (),
+                            move |bounds, _, _| measured.set(bounds),
                             move |bounds, _, window, _| viewport.borrow_mut().paint(bounds, window),
                         )
                         .absolute()
@@ -88,7 +102,8 @@ impl Workspace {
                             .justify_center()
                             .child(quiet(hint, cx).text_size(px(13.)))
                     }))
-                    .children(self.caption(cx))
+                    .children(self.captions(cx))
+                    .children(self.labels(cx))
                     .child(self.stage_tools(cx))
                     .children(error.map(|error| {
                         h_flex()
@@ -122,6 +137,109 @@ impl Workspace {
             .children(self.transport(cx))
     }
 
+    /// Lets Bevy find the joint there.
+    fn point(&self, at: Option<Point<Pixels>>) {
+        let bounds = self.stage_bounds.get();
+        let part = at.filter(|_| bounds.size.width > px(0.)).map(|at| {
+            Vec2::new(
+                (at.x - bounds.origin.x) / bounds.size.width,
+                (at.y - bounds.origin.y) / bounds.size.height,
+            )
+        });
+        self.send(Command::Point(part));
+    }
+
+    /// Says what each of the models is and does.
+    fn captions(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if !self.comparing() {
+            let caption = self.caption(cx).map(IntoElement::into_any_element);
+            return caption.into_iter().collect();
+        }
+        let p = palette(cx);
+        let ink = ink(p);
+        let bounds = self.stage_bounds.get().size;
+        let paths: Vec<_> = self.model.iter().chain(&self.guests).collect();
+        let cells = cells(paths.len(), bounds.width.into(), bounds.height.into());
+        paths
+            .iter()
+            .zip(cells)
+            .enumerate()
+            .map(|(i, (path, cell))| {
+                let state = i.checked_sub(1).and_then(|i| self.snapshot.guests.get(i));
+                let error = state.and_then(|state| state.error.clone());
+                let text = match (error, self.library.get(path)) {
+                    (Some(error), _) => error,
+                    _ if state.is_some_and(|state| state.loading) => "Loading".into(),
+                    (None, Some(file)) => self.status(file),
+                    (None, None) => String::new(),
+                };
+                div()
+                    .absolute()
+                    .left(relative(cell.at.0))
+                    .top(relative(cell.at.1))
+                    .w(relative(cell.size.0))
+                    .h(relative(cell.size.1))
+                    .border_color(ink.opacity(0.18))
+                    .when(cell.at.0 > 0., |cell| cell.border_l_1())
+                    .when(cell.at.1 > 0., |cell| cell.border_t_1())
+                    .child(
+                        // Rather over the feet than over the heads.
+                        v_flex()
+                            .absolute()
+                            .bottom(px(8.))
+                            .left(px(14.))
+                            .right(px(10.))
+                            .text_color(ink)
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .truncate()
+                                    .child(stem(path)),
+                            )
+                            .child(div().text_size(px(12.5)).opacity(0.75).child(text)),
+                    )
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    /// The names of the bone that is pointed out.
+    fn labels(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let p = palette(cx);
+        self.bone_labels()
+            .into_iter()
+            .zip(&self.snapshot.spots)
+            .filter_map(|(label, spot)| Some((label?, (*spot)?)))
+            .map(|((start, name, odd), spot)| {
+                div()
+                    .absolute()
+                    .top(relative(spot.y))
+                    .mt(px(-12.))
+                    // Away from the edge that it would run into.
+                    .map(|label| {
+                        if spot.x > 0.7 {
+                            label.right(relative(1. - spot.x)).mr(px(12.))
+                        } else {
+                            label.left(relative(spot.x)).ml(px(12.))
+                        }
+                    })
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(if odd { p.odd } else { p.accent })
+                    .text_size(px(12.5))
+                    .whitespace_nowrap()
+                    .flex()
+                    .child(div().text_color(p.muted).child(start))
+                    .child(name)
+                    .into_any_element()
+            })
+            .collect()
+    }
+
     /// The model's name and measurements.
     fn caption(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let path = self.model.as_ref()?;
@@ -138,15 +256,13 @@ impl Workspace {
             }
             facts.push(bytes(file.bytes));
         }
-        // On a backdrop that isn't the theme's own, its text colour might not show.
-        let bright = palette(cx).stage[0].g > 0.5;
-        let ink = gpui_kit::rgb(if bright { 0x15181d } else { 0xeceef2 });
+        let ink = ink(palette(cx));
         Some(
             v_flex()
                 .absolute()
                 .left(px(14.))
                 .top(px(9.))
-                .right(px(150.))
+                .right(px(180.))
                 .text_color(ink)
                 .child(
                     div()
@@ -186,6 +302,16 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_menu(Menu::View, cx))),
                     )
                     .children(view_menu),
+            )
+            .child(
+                tool(
+                    "rig",
+                    IconName::Bone,
+                    "Bones, and comparing them with other models (R)",
+                    self.settings.show_rig,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_rig(cx))),
             )
             .child(
                 tool(
@@ -266,7 +392,7 @@ impl Workspace {
     fn transport(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let p = palette(cx);
         let id = self.clip.clone().filter(|_| !self.resting)?;
-        self.fit(&id)?;
+        self.plays(&id).then_some(())?;
         let playback = self
             .snapshot
             .playback
@@ -286,7 +412,7 @@ impl Workspace {
             this.send(Command::Speed(speed));
             this.changed(cx);
         }
-        let room = if self.settings.show_clips && self.settings.clips_beside {
+        let room = if self.settings.show_clips && self.is_beside() {
             self.panes.right - self.panes.clips_width
         } else {
             self.panes.right
@@ -409,6 +535,12 @@ impl Workspace {
                 ),
         )
     }
+}
+
+/// For text on the backdrop, where the theme's own text colour might not show.
+fn ink(p: Palette) -> Hsla {
+    let bright = p.stage[0].g > 0.5;
+    gpui_kit::rgb(if bright { 0x15181d } else { 0xeceef2 }).into()
 }
 
 fn metres(length: f32) -> String {

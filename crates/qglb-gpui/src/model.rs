@@ -12,14 +12,14 @@ use bevy::{
     prelude::*,
 };
 
-use crate::{animation::ModelAnim, camera::OrbitCamera, library::is_helper};
+use crate::{animation::ModelAnim, camera::OrbitCamera, guests::Follower, library::is_helper};
 
 /// A collider, particle emitter or the like, which isn't part of the picture.
 #[derive(Component)]
 pub struct Helper;
 
 /// Room left around the model, as a part of its size.
-const MARGIN: f32 = 1.3;
+pub const MARGIN: f32 = 1.3;
 
 /// How many vertices of a mesh are looked at to find its size.
 const MAX_POINTS: usize = 20_000;
@@ -40,8 +40,10 @@ pub struct Viewer {
     pub error: Option<String>,
     /// Respawn without re-framing the camera (used to reset an animated pose).
     pub keep_camera: bool,
-    /// Width divided by height of the viewport.
+    /// Width divided by height of the model's part of the viewport.
     pub aspect: f32,
+    /// The whole viewport, in pixels.
+    pub size: UVec2,
 }
 
 impl Viewer {
@@ -89,6 +91,7 @@ pub fn process_load_request(world: &mut World) {
         gltf: Some(gltf),
         needs_spawn: true,
         aspect: viewer.aspect,
+        size: viewer.size,
         ..default()
     };
     if let Some(root) = root {
@@ -272,7 +275,9 @@ pub fn frame_model(world: &mut World) {
         *visibility = Visibility::Inherited;
     }
     if let Some(found) = found
-        && let Ok(mut orbit) = world.query::<&mut OrbitCamera>().single_mut(world)
+        && let Ok(mut orbit) = world
+            .query_filtered::<&mut OrbitCamera, Without<Follower>>()
+            .single_mut(world)
     {
         (orbit.yaw, orbit.pitch) = (0.5, -0.16);
         orbit.fit(found, aspect, MARGIN);
@@ -283,7 +288,9 @@ pub fn frame_model(world: &mut World) {
 /// Keeps a model that was framed, and not moved since, framed in a new viewport shape.
 pub fn refit(world: &mut World) {
     let aspect = world.resource::<Viewer>().aspect;
-    if let Ok(mut orbit) = world.query::<&mut OrbitCamera>().single_mut(world)
+    if let Ok(mut orbit) = world
+        .query_filtered::<&mut OrbitCamera, Without<Follower>>()
+        .single_mut(world)
         && let Some(fitted) = orbit.fitted
     {
         orbit.fit(fitted, aspect, MARGIN);

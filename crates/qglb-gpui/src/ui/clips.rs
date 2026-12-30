@@ -25,7 +25,7 @@ use super::{
     short_path,
 };
 use crate::{
-    bridge::{ClipId, PictureId, PictureJob, Remap},
+    bridge::{ClipId, Fit, PictureId, PictureJob},
     library::{Clip, ModelFile, natural, stem},
 };
 
@@ -39,7 +39,13 @@ pub struct ClipLine {
     pub label: String,
     pub duration: f32,
     /// `None` if it is for a different skeleton.
-    pub fit: Option<Option<Remap>>,
+    pub fit: Option<Fit>,
+    /// The model on show that it was found to fit: the open one, if it fits that.
+    on: Option<PathBuf>,
+    /// How many of the main bones match, if it is worth playing regardless.
+    offer: Option<(usize, usize)>,
+    /// Why it isn't.
+    reason: Option<String>,
     /// A model that it does fit.
     show_on: Option<PathBuf>,
 }
@@ -88,27 +94,32 @@ impl Workspace {
             label: clip.label.clone(),
             duration: clip.duration,
             fit,
+            on: self.model.clone(),
+            offer: None,
+            reason: None,
             show_on: None,
         };
 
-        if let Some(model) = model {
-            let own: Vec<_> = model
-                .clips
-                .iter()
-                .filter(|clip| matches(model, clip))
-                .map(|clip| line(model, clip, Some(None)))
-                .collect();
+        // Those of the models on show come first.
+        let mut seen = HashSet::new();
+        let others = self.guests.iter().filter_map(|path| self.library.get(path));
+        for file in model.into_iter().chain(others) {
+            seen.insert(file.path.clone());
+            let mut own = Vec::new();
+            for clip in file.clips.iter().filter(|clip| matches(file, clip)) {
+                let mut line = line(file, clip, None);
+                self.find_fit(&mut line, file, clip);
+                own.push(line);
+            }
             if !own.is_empty() {
-                lists.groups.push((format!("In {}", model.stem()), own));
+                lists.groups.push((format!("In {}", file.stem()), own));
             }
         }
 
-        let mut seen = HashSet::new();
         let mut folders: BTreeMap<PathBuf, Vec<Arc<ModelFile>>> = BTreeMap::new();
         for source in &self.settings.sources {
             for file in self.library.under(&source.dir, source.deep) {
                 if !file.clips.is_empty()
-                    && Some(&file.path) != self.model.as_ref()
                     && seen.insert(file.path.clone())
                     && let Some(dir) = file.path.parent()
                 {
@@ -124,15 +135,15 @@ impl Workspace {
             let mut clips = Vec::new();
             for file in &files {
                 for clip in &file.clips {
-                    let fit = model.and_then(|model| model.fit(clip));
-                    if model.is_some() && fit.is_none() && self.settings.only_fitting {
+                    let mut line = line(file, clip, None);
+                    self.find_fit(&mut line, file, clip);
+                    if model.is_some() && line.fit.is_none() && self.settings.only_fitting {
                         lists.hidden += 1;
                         continue;
                     }
                     if !matches(file, clip) {
                         continue;
                     }
-                    let mut line = line(file, clip, fit);
                     if line.fit.is_none() {
                         line.show_on = self.model_for(clip);
                     }
@@ -146,7 +157,30 @@ impl Workspace {
             }
         }
         self.clips = Rc::new(lists);
+        self.lay_table();
         cx.notify();
+    }
+
+    /// Finds out which of the models on show can play a clip, and how.
+    fn find_fit(&self, line: &mut ClipLine, file: &Arc<ModelFile>, clip: &Clip) {
+        for path in self.model.iter().chain(&self.guests) {
+            let Some(model) = self.library.get(path) else {
+                continue;
+            };
+            match self.fit_clip(file, clip, model) {
+                Ok(fit) => {
+                    line.fit = Some(fit);
+                    line.on = Some(path.clone());
+                    return;
+                }
+                Err(why) if line.reason.is_none() => {
+                    let pairing = self.pairing(file, model);
+                    line.offer = pairing.problem.is_none().then_some(pairing.count);
+                    line.reason = Some(why);
+                }
+                Err(_) => {}
+            }
+        }
     }
 
     /// A model that the clip fits: rather one that is listed than one from elsewhere.
@@ -164,7 +198,7 @@ impl Workspace {
     }
 
     fn clips_pane_width(&self) -> f32 {
-        if self.settings.clips_beside {
+        if self.is_beside() {
             self.panes.clips_width
         } else {
             self.panes.right
@@ -302,27 +336,30 @@ impl Workspace {
                         })),
                     )
             })
-            .child(
-                tool(
-                    "dock",
-                    if beside {
-                        IconName::PanelBottom
-                    } else {
-                        IconName::PanelRight
-                    },
-                    if beside {
-                        "Put this pane below the model"
-                    } else {
-                        "Put this pane beside the model"
-                    },
-                    false,
-                    cx,
+            // Beside the model is where the rig is.
+            .when(!self.settings.show_rig, |header| {
+                header.child(
+                    tool(
+                        "dock",
+                        if beside {
+                            IconName::PanelBottom
+                        } else {
+                            IconName::PanelRight
+                        },
+                        if beside {
+                            "Put this pane below the model"
+                        } else {
+                            "Put this pane beside the model"
+                        },
+                        false,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings.clips_beside = !this.settings.clips_beside;
+                        this.changed(cx);
+                    })),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.settings.clips_beside = !this.settings.clips_beside;
-                    this.changed(cx);
-                })),
-            );
+            });
         let pane = v_flex().size_full().bg(p.bg).child(header);
         if !on_clips {
             return pane.child(self.scene(cx));
@@ -564,14 +601,14 @@ impl Workspace {
     }
 
     fn pose_picture(&mut self, clip: &ClipLine) -> Option<Arc<gpui_kit::RenderImage>> {
-        let remap = clip.fit.clone()?;
-        let model = self.model.clone()?;
+        let fit = clip.fit.clone()?;
+        let model = clip.on.clone()?;
         self.picture(PictureJob {
             id: PictureId {
                 model,
                 clip: Some(clip.id.clone()),
             },
-            remap,
+            fit,
         })
     }
 
@@ -603,7 +640,18 @@ impl Workspace {
             self.wave(&clip.id, cx)
         };
         let done = if on { self.progress(clip) } else { 0. };
-        let note = clip_note(&clip.id, &clip.label, self.model.as_ref());
+        let mut note = clip_note(&clip.id, &clip.label, self.model.as_ref());
+        if matches!(clip.fit, Some(Fit::Adapted(_))) {
+            note = Some(note.map_or("Adapted".into(), |file| format!("{file}, adapted")));
+        }
+        if let Some(on) = clip
+            .on
+            .as_ref()
+            .filter(|on| Some(*on) != self.model.as_ref())
+        {
+            let only = format!("only on {}", stem(on));
+            note = Some(note.map_or(only.clone(), |note| format!("{note}, {only}")));
+        }
         let id = clip.id.clone();
         h_flex()
             .id(line_id(&clip.id))
@@ -672,16 +720,43 @@ impl Workspace {
                     this.play(id.clone(), false);
                 }))
         });
-        let note = self
-            .model
-            .is_some()
-            .then(|| "Different skeleton".to_string());
+        let anyway = clip.offer.map(|_| {
+            let id = clip.id.clone();
+            bordered(("anyway", i), cx)
+                .h(px(if narrow { 25. } else { 30. }))
+                .flex_none()
+                .child("Play anyway")
+                .tip("Carry the motion over to this model's bones")
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.play_anyway(id.clone(), cx);
+                    cx.notify();
+                }))
+        });
+        let note = self.model.is_some().then(|| clip.difference());
+        let full = note.clone();
+        let offered = anyway.is_some();
+        let count = clip
+            .offer
+            .filter(|_| narrow)
+            .map(|(both, all)| quiet(format!("{both} of {all} bones"), cx).text_size(px(12.)));
+        let button = (button.is_some() || anyway.is_some()).then(|| {
+            h_flex()
+                .min_w_0()
+                .max_w_full()
+                .gap(px(6.))
+                .children(anyway)
+                // A narrow list has no room for both.
+                .children(button.filter(|_| !narrow || !offered))
+                .children(count)
+        });
         let (inside, outside) = if narrow {
             (button, None)
         } else {
             (None, button)
         };
         h_flex()
+            .id(("other", i))
+            .when_some(full, |row, full| row.tip(full))
             .h_full()
             .w_full()
             .pl(px(4.))
@@ -720,7 +795,10 @@ impl Workspace {
         let fits = clip.fit.is_some();
         let image = self.pose_picture(clip);
         let (id, model) = (clip.id.clone(), clip.show_on.clone());
+        let offered = clip.offer.is_some();
         let tip = match &model {
+            _ if offered => format!("{}. Click to play it anyway", clip.difference()),
+            None if !fits => clip.difference(),
             Some(model) if !fits => format!("Different skeleton. Show on {}", stem(model)),
             _ => clip.id.file.display().to_string(),
         };
@@ -767,6 +845,11 @@ impl Workspace {
             )
             .tip(tip)
             .on_click(cx.listener(move |this, _, window, cx| {
+                if offered {
+                    this.play_anyway(id.clone(), cx);
+                    cx.notify();
+                    return;
+                }
                 if !fits {
                     let Some(model) = model.clone() else { return };
                     this.resting = false;
@@ -776,6 +859,19 @@ impl Workspace {
                 cx.notify();
             }))
             .into_any_element()
+    }
+}
+
+impl ClipLine {
+    /// What keeps it from simply playing on the open model.
+    fn difference(&self) -> String {
+        match (&self.offer, &self.reason) {
+            (Some((both, all)), _) => {
+                format!("Different skeleton, {both} of {all} main bones match")
+            }
+            (None, Some(why)) => format!("Too different to play: {why}"),
+            _ => "Different skeleton".into(),
+        }
     }
 }
 

@@ -6,9 +6,11 @@ mod animation;
 mod bridge;
 mod camera;
 mod engine;
+mod guests;
 mod library;
 mod look;
 mod model;
+mod rig;
 mod settings;
 mod studio;
 mod theme;
@@ -43,6 +45,7 @@ icon_assets!(
         Folder,
         LayoutGrid,
         Lightbulb,
+        Link,
         Maximize,
         PanelBottom,
         PanelLeft,
@@ -56,6 +59,7 @@ icon_assets!(
         Rows3,
         Search,
         Square,
+        Unlink,
         X
     ]
 );

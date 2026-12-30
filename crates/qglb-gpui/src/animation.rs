@@ -10,9 +10,9 @@ use bevy::{
 };
 
 use crate::{
-    bridge::{ClipId, Remap},
+    bridge::{ClipId, Fit},
     look::Look,
-    model::{Viewer, children, tidy},
+    model::{Viewer, children, descendants, tidy},
 };
 
 pub struct Playing {
@@ -23,7 +23,8 @@ pub struct Playing {
 
 pub struct Request {
     pub clip: ClipId,
-    pub remap: Option<Remap>,
+    /// `None` if the model itself can't play it, but one next to it can.
+    pub fit: Option<Fit>,
     pub paused: bool,
 }
 
@@ -32,6 +33,10 @@ pub struct ModelAnim {
     /// The model root that is ready to be animated, with its top-level nodes.
     pub ready: Option<Entity>,
     pub players: Vec<Entity>,
+    /// The ones that the clip runs on: the model's, or a mere clock.
+    pub driving: Vec<Entity>,
+    clock: Option<Entity>,
+    rest: Rest,
     pub playing: Option<Playing>,
     pub request: Option<Request>,
     pub error: Option<String>,
@@ -46,12 +51,45 @@ impl Default for ModelAnim {
         Self {
             ready: None,
             players: Vec::new(),
+            driving: Vec::new(),
+            clock: None,
+            rest: Rest::default(),
             playing: None,
             request: None,
             error: None,
             looping: true,
             speed: 1.0,
             source: None,
+        }
+    }
+}
+
+/// Where everything was before any clip moved it.
+#[derive(Default)]
+pub struct Rest(Vec<(Entity, Transform)>);
+
+impl Rest {
+    pub fn of(world: &World, root: Entity) -> Self {
+        let place = |entity| Some((entity, *world.get::<Transform>(entity)?));
+        Self(
+            descendants(world, root)
+                .into_iter()
+                .filter_map(place)
+                .collect(),
+        )
+    }
+
+    /// Stops the players and puts everything back.
+    pub fn restore(&self, world: &mut World, players: &[Entity]) {
+        for &player in players {
+            if let Some(mut player) = world.get_mut::<AnimationPlayer>(player) {
+                player.stop_all();
+            }
+        }
+        for (entity, rest) in &self.0 {
+            if let Some(mut transform) = world.get_mut::<Transform>(*entity) {
+                *transform = *rest;
+            }
         }
     }
 }
@@ -94,12 +132,12 @@ pub fn load(world: &World, clip: &ClipId) -> Handle<Gltf> {
         .load(AssetPath::from(clip.file.clone()))
 }
 
-/// The clip from a loaded file, translated to the model's bones if they need it.
+/// The clip from a loaded file, made to suit the model's bones if need be.
 pub fn find_clip(
     world: &mut World,
     file: &Handle<Gltf>,
     index: usize,
-    remap: Option<&Remap>,
+    fit: &Fit,
 ) -> Option<Handle<AnimationClip>> {
     let clip = world
         .resource::<Assets<Gltf>>()
@@ -107,8 +145,13 @@ pub fn find_clip(
         .animations
         .get(index)?
         .clone();
-    let Some(remap) = remap else {
-        return Some(clip);
+    let remap = match fit {
+        Fit::Same => return Some(clip),
+        Fit::Renamed(remap) => remap,
+        Fit::Adapted(adaptation) => {
+            let clip = adaptation.bake(index)?;
+            return Some(world.resource_mut::<Assets<AnimationClip>>().add(clip));
+        }
     };
     let mut clips = world.resource_mut::<Assets<AnimationClip>>();
     let from = clips.get(&clip)?;
@@ -162,7 +205,9 @@ pub fn prepare_model(world: &mut World) {
         world.resource_mut::<Look>().stale = true;
         Some(players)
     });
+    let rest = root.map(|root| Rest::of(world, root)).unwrap_or_default();
     let mut anim = world.resource_mut::<ModelAnim>();
+    anim.rest = rest;
     anim.ready = root.filter(|_| players.is_some());
     anim.players = players.unwrap_or_default();
     anim.playing = None;
@@ -186,28 +231,45 @@ pub fn play_request(world: &mut World) {
     .unwrap_or_else(|| load(world, &request.clip));
 
     let error = match world.resource::<AssetServer>().load_state(&file) {
-        LoadState::Loaded => {
-            match find_clip(world, &file, request.clip.index, request.remap.as_ref()) {
-                Some(asset) => {
-                    let anim = world.resource::<ModelAnim>();
-                    let (players, looping, speed) =
-                        (anim.players.clone(), anim.looping, anim.speed);
-                    let node = start(world, &players, asset.clone(), |active| {
-                        active.set_repeat(repeat(looping)).set_speed(speed);
-                        if request.paused {
-                            active.pause();
-                        }
-                    });
-                    world.resource_mut::<ModelAnim>().playing = Some(Playing {
-                        clip: request.clip,
-                        asset,
-                        node,
-                    });
-                    None
-                }
-                None => Some("The animation is no longer in its file".to_string()),
+        LoadState::Loaded => match find_clip(
+            world,
+            &file,
+            request.clip.index,
+            request.fit.as_ref().unwrap_or(&Fit::Same),
+        ) {
+            Some(asset) => {
+                let mut anim = world.resource_mut::<ModelAnim>();
+                let rest = std::mem::take(&mut anim.rest);
+                let (players, looping, speed) = (anim.players.clone(), anim.looping, anim.speed);
+                // What the last clip moved, this one may leave alone.
+                rest.restore(world, &players);
+                let players = if request.fit.is_some() {
+                    players
+                } else {
+                    let clock = world.resource::<ModelAnim>().clock;
+                    let clock =
+                        clock.unwrap_or_else(|| world.spawn(AnimationPlayer::default()).id());
+                    world.resource_mut::<ModelAnim>().clock = Some(clock);
+                    vec![clock]
+                };
+                let node = start(world, &players, asset.clone(), |active| {
+                    active.set_repeat(repeat(looping)).set_speed(speed);
+                    if request.paused {
+                        active.pause();
+                    }
+                });
+                let mut anim = world.resource_mut::<ModelAnim>();
+                anim.rest = rest;
+                anim.driving = players;
+                anim.playing = Some(Playing {
+                    clip: request.clip,
+                    asset,
+                    node,
+                });
+                None
             }
-        }
+            None => Some("The animation is no longer in its file".to_string()),
+        },
         LoadState::Failed(error) => Some(error.to_string()),
         _ => {
             // Still loading: try again next frame.

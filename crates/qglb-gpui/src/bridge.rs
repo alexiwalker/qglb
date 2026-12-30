@@ -5,7 +5,7 @@
 //! without copying it through the CPU) and with [`Picture`]s for the lists.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -18,8 +18,21 @@ use bevy::{
 use gpui_wgpu::wgpu;
 use serde::{Deserialize, Serialize};
 
+use crate::rig::Adaptation;
+
 /// Which bone of the model takes the place of which bone of a clip.
 pub type Remap = Arc<HashMap<AnimationTargetId, AnimationTargetId>>;
+
+/// How a clip gets to drive a model.
+#[derive(Clone, Debug)]
+pub enum Fit {
+    /// It is for a rig with the same names.
+    Same,
+    /// Only the top node has another name.
+    Renamed(Remap),
+    /// It is for another rig, and has to be carried over.
+    Adapted(Adaptation),
+}
 
 /// An animation: the file it is in and its place there.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -38,7 +51,7 @@ pub struct PictureId {
 #[derive(Clone, Debug)]
 pub struct PictureJob {
     pub id: PictureId,
-    pub remap: Option<Remap>,
+    pub fit: Fit,
 }
 
 pub struct Picture {
@@ -67,9 +80,16 @@ pub struct Drawing {
     pub grid: bool,
     pub bones: bool,
     pub wire: bool,
+    /// The meshes, as opposed to the skeleton inside them.
+    #[serde(skip, default = "yes")]
+    pub body: bool,
     /// Outlines of colliders and particle emitters, which are otherwise left out.
     pub helpers: bool,
     pub spin: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for Drawing {
@@ -79,6 +99,7 @@ impl Default for Drawing {
             grid: true,
             bones: false,
             wire: false,
+            body: true,
             helpers: false,
             spin: false,
         }
@@ -90,10 +111,11 @@ pub enum Command {
     /// The viewport's size in device pixels.
     Resize(u32, u32),
     Drawing(Drawing),
-    /// sRGB colours for the floor grid and for outlines.
+    /// sRGB colours for the floor grid, for outlines, and for bones that differ.
     Inks {
         grid: [f32; 3],
         accent: [f32; 3],
+        odd: [f32; 3],
     },
     Orbit(Vec2),
     Pan(Vec2),
@@ -104,9 +126,18 @@ pub enum Command {
     SetAllVisible(bool),
     Play {
         clip: ClipId,
-        remap: Option<Remap>,
+        /// `None` if only the models next to it can play it.
+        fit: Option<Fit>,
         paused: bool,
     },
+    /// The models next to the open one.
+    Compare(Vec<PathBuf>),
+    /// What those are to play, in time with the open one.
+    Follow(Vec<(PathBuf, Option<(ClipId, Fit)>)>),
+    /// Bones to draw in another colour, and one to point out, for each model.
+    Mark(Vec<Marks>),
+    /// Where the pointer is, as parts of the viewport's size, to find the joint there.
+    Point(Option<Vec2>),
     TogglePlaying,
     /// Stop and go back to the rest pose.
     Stop,
@@ -117,6 +148,53 @@ pub enum Command {
     Pictures(Vec<PictureJob>),
     /// The model under the pointer and how far it is turned.
     Turn(Option<(PictureJob, f32)>),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Marks {
+    pub odd: HashSet<AnimationTargetId>,
+    pub shown: Option<AnimationTargetId>,
+}
+
+/// As many models as fit next to each other, the open one included.
+pub const MOST_MODELS: usize = 4;
+
+/// A part of the viewport, in parts of its size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cell {
+    pub at: (f32, f32),
+    pub size: (f32, f32),
+}
+
+impl Cell {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.at.0
+            && x < self.at.0 + self.size.0
+            && y >= self.at.1
+            && y < self.at.1 + self.size.1
+    }
+}
+
+/// Divides a viewport of this shape so that models standing up are as large as can be.
+pub fn cells(count: usize, width: f32, height: f32) -> Vec<Cell> {
+    let count = count.max(1);
+    let room = |columns: usize| {
+        let rows = count.div_ceil(columns) as f32;
+        (width / columns as f32 / 0.6).min(height / rows)
+    };
+    let columns = (1..=count)
+        // No empty parts.
+        .filter(|columns| count.is_multiple_of(*columns))
+        .max_by(|a, b| room(*a).total_cmp(&room(*b)))
+        .unwrap_or(1);
+    let rows = count.div_ceil(columns);
+    let size = (1.0 / columns as f32, 1.0 / rows as f32);
+    (0..count)
+        .map(|i| Cell {
+            at: ((i % columns) as f32 * size.0, (i / columns) as f32 * size.1),
+            size,
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,6 +240,19 @@ pub struct Snapshot {
     pub nodes: Vec<Node>,
     pub anim_error: Option<String>,
     pub playback: Option<Playback>,
+    /// The models next to the open one.
+    pub guests: Vec<GuestState>,
+    /// Where the bone to point out is in the picture, for each model.
+    pub spots: Vec<Option<Vec2>>,
+    /// The model and the joint under the pointer.
+    pub pointed: Option<(usize, AnimationTargetId)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GuestState {
+    pub path: PathBuf,
+    pub loading: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Clone)]

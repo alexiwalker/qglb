@@ -1,5 +1,6 @@
 //! The window: folders, the models in them, the open model and its animations.
 
+mod bones;
 mod clips;
 mod folders;
 mod models;
@@ -36,9 +37,10 @@ use gpui_kit::{
 
 use crate::{
     bridge::{
-        ClipId, Command, PICTURE_SIZE, Picture, PictureId, PictureJob, Remap, Shared, Snapshot,
+        ClipId, Command, Fit, Marks, PICTURE_SIZE, Picture, PictureId, PictureJob, Shared, Snapshot,
     },
-    library::{self, Library, ModelFile, Wave, file_name, is_model_file, stem},
+    library::{self, Clip, Library, ModelFile, Wave, file_name, is_model_file, stem},
+    rig::{self, Adaptation, Pairing, Relation},
     settings::{Settings, Source},
     theme::Palette,
     viewport::Viewport,
@@ -57,6 +59,7 @@ gpui_kit::actions!(
         FrameModel,
         LargeView,
         ToggleClips,
+        ToggleRig,
         ToggleGrid,
         ToggleBones,
         ToggleWire,
@@ -78,6 +81,7 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("f", FrameModel, context),
         KeyBinding::new("v", LargeView, context),
         KeyBinding::new("a", ToggleClips, context),
+        KeyBinding::new("r", ToggleRig, context),
         KeyBinding::new("g", ToggleGrid, context),
         KeyBinding::new("b", ToggleBones, context),
         KeyBinding::new("w", ToggleWire, context),
@@ -100,6 +104,17 @@ pub enum Menu {
     View,
     Theme,
     Sources,
+    Compare,
+    /// The bones to choose from, in a row and a column of the rig.
+    Pair(usize, usize),
+}
+
+/// A bone that was made to go with one of the open model's by hand.
+struct HandPair {
+    main: PathBuf,
+    guest: PathBuf,
+    bone: usize,
+    follower: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -114,6 +129,7 @@ enum Divider {
     Models,
     ClipsHeight,
     ClipsWidth,
+    RigWidth,
 }
 
 #[derive(Clone, Copy)]
@@ -132,6 +148,7 @@ struct Panes {
     right: f32,
     clips_height: f32,
     clips_width: f32,
+    rig: f32,
     height: f32,
 }
 
@@ -146,6 +163,9 @@ enum Purpose {
     Open,
     Animations,
 }
+
+/// By the clip's file and the model's.
+type Pairings = HashMap<(PathBuf, PathBuf), Arc<Pairing>>;
 
 pub struct Workspace {
     focus: FocusHandle,
@@ -174,6 +194,27 @@ pub struct Workspace {
     paused: bool,
     find_clip: Entity<InputState>,
     clips: Rc<ClipLists>,
+    /// How the rigs of a clip's file and a model compare, as far as was asked.
+    pairings: RefCell<Pairings>,
+    /// The clip files to play on a model though their rigs differ.
+    forced: HashSet<(PathBuf, PathBuf)>,
+    by_hand: Vec<HandPair>,
+
+    /// The models next to the open one.
+    guests: Vec<PathBuf>,
+    relations: RefCell<HashMap<(PathBuf, PathBuf), (Relation, String)>>,
+    table: Rc<bones::Table>,
+    /// Rows of the table opened or closed by hand.
+    toggled_bones: HashMap<usize, bool>,
+    hovered_bone: Option<usize>,
+    pinned_bone: Option<usize>,
+    /// What Bevy was last told to mark.
+    marks: Vec<Marks>,
+    only_odd: bool,
+    hide_body: bool,
+    /// Where the viewport is, and where the button went down in it.
+    stage_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pressed: Option<Point<Pixels>>,
     waves: HashMap<PathBuf, Option<Rc<HashMap<usize, Wave>>>>,
 
     pictures: HashMap<PictureId, Kept>,
@@ -199,6 +240,7 @@ pub struct Workspace {
     models_scroll: VirtualListScrollHandle,
     clips_scroll: VirtualListScrollHandle,
     nodes_scroll: VirtualListScrollHandle,
+    bones_scroll: VirtualListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -304,6 +346,20 @@ impl Workspace {
             paused: false,
             find_clip,
             clips: Default::default(),
+            pairings: Default::default(),
+            forced: HashSet::new(),
+            by_hand: Vec::new(),
+            guests: Vec::new(),
+            relations: Default::default(),
+            table: Default::default(),
+            toggled_bones: HashMap::new(),
+            hovered_bone: None,
+            pinned_bone: None,
+            marks: Vec::new(),
+            only_odd: false,
+            hide_body: false,
+            stage_bounds: Default::default(),
+            pressed: None,
             waves: HashMap::new(),
             pictures: HashMap::new(),
             wanted: Vec::new(),
@@ -324,10 +380,11 @@ impl Workspace {
             models_scroll: VirtualListScrollHandle::new(),
             clips_scroll: VirtualListScrollHandle::new(),
             nodes_scroll: VirtualListScrollHandle::new(),
+            bones_scroll: VirtualListScrollHandle::new(),
             _subscriptions: subscriptions,
         };
         this.recolor(cx);
-        this.send(Command::Drawing(this.settings.drawing));
+        this.send_drawing();
         this.send(Command::Speed(this.settings.speed));
         this.send(Command::Looping(this.settings.looping));
         for root in this.settings.roots.clone() {
@@ -366,8 +423,16 @@ impl Workspace {
         self.send(Command::Inks {
             grid: plain(p.grid),
             accent: plain(p.accent_rgb),
+            odd: plain(p.odd_rgb),
         });
         self.changed(cx);
+    }
+
+    fn send_drawing(&self) {
+        let mut drawing = self.settings.drawing;
+        drawing.bones |= self.settings.show_rig;
+        drawing.body = !self.hide_body || !self.settings.show_rig;
+        self.send(Command::Drawing(drawing));
     }
 
     fn draw_as(
@@ -376,12 +441,16 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         change(&mut self.settings.drawing);
-        self.send(Command::Drawing(self.settings.drawing));
+        self.send_drawing();
         self.changed(cx);
     }
 
     fn engine_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pointed = self.snapshot.pointed;
         self.snapshot = self.shared.snapshot();
+        if self.snapshot.pointed != pointed {
+            self.follow_pointer();
+        }
         for picture in self.shared.take_pictures() {
             self.keep_picture(picture, window, cx);
         }
@@ -492,6 +561,14 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 this.searching -= 1;
                 let changed: HashSet<_> = this.library.replace(&root, found).into_iter().collect();
+                this.pairings
+                    .borrow_mut()
+                    .retain(|(clip, model), _| !changed.contains(clip) && !changed.contains(model));
+                this.relations
+                    .borrow_mut()
+                    .retain(|(main, guest), _| !changed.contains(main) && !changed.contains(guest));
+                this.by_hand
+                    .retain(|pair| !changed.contains(&pair.main) && !changed.contains(&pair.guest));
                 if !changed.is_empty() {
                     this.pictures.retain(|id, _| {
                         !changed.contains(&id.model)
@@ -683,7 +760,15 @@ impl Workspace {
         self.toggled.clear();
         self.send(Command::Open(path.clone()));
         self.settings.model = Some(path.clone());
-        self.model = Some(path);
+        let old = self.model.replace(path.clone());
+        if let Some(at) = self.guests.iter().position(|guest| *guest == path) {
+            // They change places.
+            match old {
+                Some(old) => self.guests[at] = old,
+                None => drop(self.guests.remove(at)),
+            }
+            self.send(Command::Compare(self.guests.clone()));
+        }
         self.list_clips(cx);
         // The clip carries over to the next model, if it fits.
         let before = self.clip.take();
@@ -699,6 +784,7 @@ impl Workspace {
                 None => self.clip = before,
             }
         }
+        self.send_follow();
         self.changed(cx);
     }
 
@@ -719,7 +805,7 @@ impl Workspace {
 
     /// Plays something if nothing is playing, for when more clips have been found.
     fn start_a_clip(&mut self, frame: bool) {
-        let active = self.clip.as_ref().is_some_and(|id| self.fit(id).is_some());
+        let active = self.clip.as_ref().is_some_and(|id| self.plays(id));
         if self.model.is_none() || self.resting || active {
             return;
         }
@@ -732,28 +818,109 @@ impl Workspace {
         }
     }
 
-    fn fit(&self, id: &ClipId) -> Option<Option<Remap>> {
-        let model = self.library.get(self.model.as_ref()?)?;
-        let clips = &self.library.get(&id.file)?.clips;
-        let clip = clips.iter().find(|clip| clip.index == id.index)?;
-        if id.file == model.path {
-            return Some(None);
+    /// Which bones of a model follow which of a clip's rig.
+    fn pairing(&self, clip: &Arc<ModelFile>, model: &Arc<ModelFile>) -> Arc<Pairing> {
+        let key = (clip.path.clone(), model.path.clone());
+        if let Some(known) = self.pairings.borrow().get(&key) {
+            return known.clone();
         }
-        model.fit(clip)
+        let mut pairing = rig::pair(&clip.rig, &model.rig);
+        for by_hand in &self.by_hand {
+            if by_hand.guest == model.path {
+                // Whatever the open model's bone follows, its partner is to follow too.
+                let source = if by_hand.main == clip.path {
+                    Some(by_hand.bone)
+                } else {
+                    self.library.get(&by_hand.main).and_then(|main| {
+                        let to = rig::pair(&clip.rig, &main.rig);
+                        let pair = to.pairs.iter().find(|pair| pair.0 == by_hand.bone);
+                        pair.map(|pair| pair.1)
+                    })
+                };
+                if let Some(source) = source {
+                    pairing.set_follower(source, by_hand.follower);
+                }
+            } else if by_hand.main == model.path && by_hand.guest == clip.path {
+                pairing.set(by_hand.bone, by_hand.follower);
+            }
+        }
+        let pairing = Arc::new(pairing);
+        self.pairings.borrow_mut().insert(key, pairing.clone());
+        pairing
+    }
+
+    fn is_by_hand(&self, clip: &ModelFile, model: &ModelFile) -> bool {
+        self.by_hand.iter().any(|pair| {
+            pair.guest == model.path || (pair.main == model.path && pair.guest == clip.path)
+        })
+    }
+
+    fn play_anyway(&mut self, clip: ClipId, cx: &mut Context<Self>) {
+        let Some(model) = self.model.clone() else {
+            return;
+        };
+        self.forced.insert((clip.file.clone(), model));
+        self.list_clips(cx);
+        self.play(clip, false);
+    }
+
+    /// How a clip gets to drive a model, or why it doesn't.
+    fn fit_clip(
+        &self,
+        file: &Arc<ModelFile>,
+        clip: &Clip,
+        model: &Arc<ModelFile>,
+    ) -> Result<Fit, String> {
+        if file.path == model.path {
+            return Ok(Fit::Same);
+        }
+        let by_hand = self.is_by_hand(file, model);
+        if !by_hand && let Some(fit) = model.fit(clip) {
+            return Ok(fit);
+        }
+        let pairing = self.pairing(file, model);
+        if let Some(problem) = &pairing.problem {
+            return Err(problem.clone());
+        }
+        // Next to each other, all of them play whatever they can.
+        let forced = || {
+            let key = (file.path.clone(), model.path.clone());
+            self.forced.contains(&key)
+        };
+        if pairing.sure || by_hand || self.comparing() || forced() {
+            return Ok(Fit::Adapted(Adaptation {
+                clip: file.clone(),
+                model: model.clone(),
+                pairing,
+            }));
+        }
+        let (both, all) = pairing.count;
+        Err(format!("{both} of {all} main bones match"))
+    }
+
+    fn fit_on(&self, id: &ClipId, model: &Arc<ModelFile>) -> Result<Fit, String> {
+        let gone = || "the file is gone".to_string();
+        let file = self.library.get(&id.file).ok_or_else(gone)?;
+        let clip = file.clips.iter().find(|clip| clip.index == id.index);
+        self.fit_clip(file, clip.ok_or_else(gone)?, model)
+    }
+
+    /// How the clip fits the open model.
+    fn fit(&self, id: &ClipId) -> Option<Fit> {
+        let model = self.library.get(self.model.as_ref()?)?;
+        self.fit_on(id, model).ok()
     }
 
     fn play(&mut self, clip: ClipId, paused: bool) {
-        let Some(remap) = self.fit(&clip) else {
+        if !self.plays(&clip) {
             return;
-        };
+        }
+        let fit = self.fit(&clip);
         self.resting = false;
         self.paused = paused;
         self.clip = Some(clip.clone());
-        self.send(Command::Play {
-            clip,
-            remap,
-            paused,
-        });
+        self.send(Command::Play { clip, fit, paused });
+        self.send_follow();
     }
 
     fn toggle_playing(&mut self, cx: &mut Context<Self>) {
@@ -776,6 +943,7 @@ impl Workspace {
     fn rest(&mut self, cx: &mut Context<Self>) {
         self.resting = true;
         self.send(Command::Stop);
+        self.send_follow();
         cx.notify();
     }
 
@@ -855,6 +1023,12 @@ impl Workspace {
     // --------------------------------------------------------- dragging
 
     fn mouse_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        // A quick click can be over before anything listens for its end.
+        if event.pressed_button.is_none() && self.drag.take().is_some() {
+            self.pressed = None;
+            self.changed(cx);
+            return;
+        }
         match &mut self.drag {
             Some(Drag::Camera(button, last)) => {
                 let moved = event.position - *last;
@@ -875,7 +1049,7 @@ impl Workspace {
                 let size = match divider {
                     Divider::Folders | Divider::Models => size + x,
                     Divider::ClipsHeight => size - y,
-                    Divider::ClipsWidth => size - x,
+                    Divider::ClipsWidth | Divider::RigWidth => size - x,
                 };
                 *self.size_of(divider) = Some(size);
                 self.panes = self.fit_panes();
@@ -896,6 +1070,13 @@ impl Workspace {
         };
         if ended {
             self.drag = None;
+            let clicked = self.pressed.take().is_some_and(|at| {
+                let moved = event.position - at;
+                f32::from(moved.x).hypot(moved.y.into()) < 4.
+            });
+            if clicked && let Some(row) = self.pointed_bone() {
+                self.pin_bone(row);
+            }
             self.changed(cx);
         }
     }
@@ -918,6 +1099,7 @@ impl Workspace {
             Divider::Models => &mut self.settings.models_width,
             Divider::ClipsHeight => &mut self.settings.clips_height,
             Divider::ClipsWidth => &mut self.settings.clips_width,
+            Divider::RigWidth => &mut self.settings.rig_width,
         }
     }
 
@@ -927,6 +1109,7 @@ impl Workspace {
             Divider::Models => self.panes.models,
             Divider::ClipsHeight => self.panes.clips_height,
             Divider::ClipsWidth => self.panes.clips_width,
+            Divider::RigWidth => self.panes.rig,
         }
     }
 
@@ -936,6 +1119,13 @@ impl Workspace {
         let bounds = self.body.get();
         let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
         let fit = |size: f32, min: f32, max: f32| size.min(max).max(min).round();
+        let rig = if s.show_rig {
+            // A column for each model.
+            let wanted = 250. + 75. * self.guests.len() as f32;
+            fit(s.rig_width.unwrap_or(wanted), 200., width * 0.5)
+        } else {
+            0.
+        };
         let (mut folders, mut models) = (0., 0.);
         if !self.large {
             if s.show_folders {
@@ -945,16 +1135,17 @@ impl Workspace {
                     420f32.min(width * 0.4),
                 );
             }
-            let wanted = s.models_width.unwrap_or(width * 0.29);
-            models = fit(wanted, 170., width - folders - 300.);
+            let wanted = s.models_width.unwrap_or((width - rig) * 0.29);
+            models = fit(wanted, 170., width - folders - rig - 300.);
         }
-        let right = width - folders - models;
+        let right = width - folders - models - rig;
         Panes {
             folders,
             models,
             right,
             clips_height: fit(s.clips_height.unwrap_or(height * 0.38), 110., height - 190.),
             clips_width: fit(s.clips_width.unwrap_or(310.), 210., right - 260.),
+            rig,
             height,
         }
     }
@@ -969,6 +1160,7 @@ impl Workspace {
             Divider::Folders => panes.folders,
             Divider::Models => panes.folders + panes.models,
             Divider::ClipsWidth => panes.folders + panes.models + panes.right - panes.clips_width,
+            Divider::RigWidth => panes.folders + panes.models + panes.right,
             Divider::ClipsHeight => panes.height - panes.clips_height,
         };
         const REACH: f32 = 5.;
@@ -983,7 +1175,7 @@ impl Workspace {
             .justify_center();
         let area = if level {
             area.left(px(panes.folders + panes.models))
-                .right_0()
+                .right(px(panes.rig))
                 .top(px(at - REACH))
                 .h(px(REACH * 2.))
                 .cursor_row_resize()
@@ -1054,6 +1246,7 @@ impl Workspace {
             .on_action(cx.listener(|this, _: &FrameModel, _, _| this.send(Command::Frame)))
             .on_action(cx.listener(|this, _: &LargeView, _, cx| this.toggle_large(cx)))
             .on_action(cx.listener(|this, _: &ToggleClips, _, cx| this.toggle_clips(cx)))
+            .on_action(cx.listener(|this, _: &ToggleRig, _, cx| this.toggle_rig(cx)))
             .on_action(
                 cx.listener(|this, _: &ToggleGrid, _, cx| this.draw_as(|d| d.grid = !d.grid, cx)),
             )
@@ -1075,6 +1268,11 @@ impl Workspace {
                 this.focus.focus(window, cx);
                 cx.notify();
             }))
+    }
+
+    /// The animations are below the model while the rig is beside it.
+    fn is_beside(&self) -> bool {
+        self.settings.clips_beside && !self.settings.show_rig
     }
 
     fn toggle_large(&mut self, cx: &mut Context<Self>) {
@@ -1103,10 +1301,11 @@ impl Render for Workspace {
         let p = palette(cx);
         self.frame += 1;
         self.wanted.clear();
+        self.send_marks();
         self.panes = self.fit_panes();
         let panes = self.panes;
         let s = &self.settings;
-        let (beside, clips) = (s.clips_beside, s.show_clips);
+        let (beside, clips) = (self.is_beside(), s.show_clips);
         let ready = panes.height > 0.;
         // Letters are for the search fields while one of them is in use.
         let typing = [&self.find_model, &self.find_clip]
@@ -1126,6 +1325,9 @@ impl Render for Workspace {
             } else {
                 Divider::ClipsHeight
             });
+        }
+        if panes.rig > 0. {
+            dividers.push(Divider::RigWidth);
         }
         let dividers: Vec<_> = dividers
             .into_iter()
@@ -1213,6 +1415,15 @@ impl Render for Workspace {
                             )
                         })
                         .child(right)
+                        .when(panes.rig > 0., |body| {
+                            body.child(
+                                div()
+                                    .flex_none()
+                                    .h_full()
+                                    .w(px(panes.rig))
+                                    .child(self.bones_pane(cx)),
+                            )
+                        })
                         .children(dividers)
                     }),
             )

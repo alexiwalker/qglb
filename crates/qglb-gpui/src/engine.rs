@@ -14,7 +14,7 @@ use bevy::{
     app::{AnimationSystems, PluginsState, TerminalCtrlCHandlerPlugin},
     asset::UnapprovedPathMode,
     audio::AudioPlugin,
-    camera::{ManualTextureViewHandle, RenderTarget},
+    camera::{ManualTextureViewHandle, RenderTarget, visibility::RenderLayers},
     gltf::Gltf,
     log::{Level, LogPlugin},
     prelude::*,
@@ -33,9 +33,10 @@ use gpui_wgpu::{WgpuContext, wgpu};
 
 use crate::{
     animation::{self, ModelAnim, Request},
-    bridge::{Command, Frame, Node, NodeKind, Playback, Shared, Snapshot},
+    bridge::{Command, Frame, GuestState, MOST_MODELS, Node, NodeKind, Playback, Shared, Snapshot},
     camera::{self, OrbitCamera},
-    look::{self, Look, LookPlugin},
+    guests::{self, Follower, Guests, Place},
+    look::{self, Look, LookPlugin, Pointing},
     model::{self, Helper, Viewer, children},
     studio::{self, Compiling, Studio},
 };
@@ -135,6 +136,7 @@ fn build(creation: RenderCreation) -> App {
     )
     .init_resource::<Viewer>()
     .init_resource::<ModelAnim>()
+    .init_resource::<Guests>()
     .init_resource::<Studio>()
     .init_resource::<Compiling>()
     // The viewport puts the backdrop behind the picture.
@@ -146,7 +148,9 @@ fn build(creation: RenderCreation) -> App {
         (
             model::process_load_request,
             model::spawn_when_loaded,
+            guests::spawn,
             studio::assign,
+            guests::follow_camera,
             camera::apply_orbit,
         )
             .chain(),
@@ -157,6 +161,7 @@ fn build(creation: RenderCreation) -> App {
         (
             animation::prepare_model,
             animation::play_request,
+            guests::work,
             look::apply_look,
             model::frame_model,
             studio::work,
@@ -253,6 +258,11 @@ fn is_busy(app: &App, snapshot: &Snapshot) -> bool {
         || snapshot.loading
         || viewer.framing.is_some()
         || world.resource::<Studio>().is_busy()
+        || world
+            .resource::<Guests>()
+            .0
+            .iter()
+            .any(|guest| guest.is_busy() || guest.is_loading())
         || world.resource::<ModelAnim>().request.is_some()
         || snapshot.playback.as_ref().is_some_and(|p| p.running)
         || (world.resource::<Look>().drawing.spin && viewer.root.is_some())
@@ -270,11 +280,12 @@ fn apply(world: &mut World, command: Command, device: &wgpu::Device, frame: &mut
             look.stale = true;
             look.drawing = drawing;
         }
-        Command::Inks { grid, accent } => {
+        Command::Inks { grid, accent, odd } => {
             let mut look = world.resource_mut::<Look>();
             look.stale = true;
             look.grid = Color::srgb_from_array(grid);
             look.accent = Color::srgb_from_array(accent);
+            look.odd = Color::srgb_from_array(odd);
         }
         Command::Orbit(delta) => with_camera(world, |camera| camera.orbit(delta)),
         Command::Pan(delta) => with_camera(world, |camera| camera.pan(delta)),
@@ -284,6 +295,9 @@ fn apply(world: &mut World, command: Command, device: &wgpu::Device, frame: &mut
             if viewer.root.is_some() {
                 viewer.framing = Some(0);
             }
+            for guest in &mut world.resource_mut::<Guests>().0 {
+                guest.framing = Some(0);
+            }
         }
         Command::SelectScene(index) => world.resource_mut::<Viewer>().select_scene(index),
         Command::SetVisible(entity, visible) => set_visible(world, entity, visible),
@@ -292,17 +306,20 @@ fn apply(world: &mut World, command: Command, device: &wgpu::Device, frame: &mut
                 set_all_visible(world, root, visible);
             }
         }
-        Command::Play {
-            clip,
-            remap,
-            paused,
-        } => {
-            world.resource_mut::<ModelAnim>().request = Some(Request {
-                clip,
-                remap,
-                paused,
-            });
+        Command::Play { clip, fit, paused } => {
+            world.resource_mut::<ModelAnim>().request = Some(Request { clip, fit, paused });
         }
+        Command::Compare(paths) => guests::invite(world, paths),
+        Command::Follow(clips) => guests::follow(world, clips),
+        Command::Mark(marks) => {
+            let places: Vec<usize> = places(world);
+            let mut pointing = world.resource_mut::<Pointing>();
+            pointing.marks = default();
+            for (place, marks) in places.into_iter().zip(marks) {
+                pointing.marks[place] = marks;
+            }
+        }
+        Command::Point(at) => world.resource_mut::<Pointing>().at = at,
         Command::TogglePlaying => with_animation(world, |anim| {
             if anim.is_finished() {
                 anim.replay();
@@ -339,6 +356,13 @@ fn apply(world: &mut World, command: Command, device: &wgpu::Device, frame: &mut
     }
 }
 
+/// The places of the models, in the order the UI has them.
+fn places(world: &World) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(world.resource::<Guests>().0.iter().map(|g| g.place))
+        .collect()
+}
+
 /// Points the camera at a new texture, creating the camera the first time.
 fn resize(world: &mut World, device: &wgpu::Device, width: u32, height: u32) -> Frame {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -364,23 +388,27 @@ fn resize(world: &mut World, device: &wgpu::Device, width: u32, height: u32) -> 
         },
     );
 
-    let mut cameras = world.query_filtered::<&mut Projection, With<OrbitCamera>>();
-    if let Ok(mut projection) = cameras.single_mut(world) {
-        // Bevy only looks at a manual texture's size again when the projection changes.
-        projection.set_changed();
-    } else {
+    let mut cameras = world.query_filtered::<(), With<OrbitCamera>>();
+    if cameras.iter(world).next().is_none() {
         let sky = look::sky(&mut world.resource_mut::<Assets<Image>>());
         world
             .spawn((
                 Camera3d::default(),
                 RenderTarget::TextureView(TARGET),
                 OrbitCamera::default(),
-                sky,
+                Place(0),
+                sky.clone(),
             ))
-            .with_child(look::fill_light(default()));
+            // All cameras point the same way, so one light will do.
+            .with_child(look::fill_light(
+                (0..MOST_MODELS).fold(RenderLayers::none(), |all, place| {
+                    all | guests::layer(place)
+                }),
+            ));
+        guests::cameras(world, RenderTarget::TextureView(TARGET), sky);
     }
-    world.resource_mut::<Viewer>().aspect = width as f32 / height as f32;
-    model::refit(world);
+    world.resource_mut::<Viewer>().size = UVec2::new(width, height);
+    guests::lay_out(world);
 
     Frame {
         // gpui works with colours that are already sRGB encoded, so it reads the
@@ -396,7 +424,10 @@ fn resize(world: &mut World, device: &wgpu::Device, width: u32, height: u32) -> 
 }
 
 fn with_camera(world: &mut World, change: impl FnOnce(&mut OrbitCamera)) {
-    if let Ok(mut camera) = world.query::<&mut OrbitCamera>().single_mut(world) {
+    if let Ok(mut camera) = world
+        .query_filtered::<&mut OrbitCamera, Without<Follower>>()
+        .single_mut(world)
+    {
         change(&mut camera);
     }
 }
@@ -406,7 +437,7 @@ fn with_animation(world: &mut World, change: impl Fn(&mut ActiveAnimation)) {
     let Some(node) = anim.playing.as_ref().map(|p| p.node) else {
         return;
     };
-    for entity in anim.players.clone() {
+    for entity in anim.driving.clone() {
         if let Some(mut player) = world.get_mut::<AnimationPlayer>(entity)
             && let Some(active) = player.animation_mut(node)
         {
@@ -459,8 +490,24 @@ fn snapshot(world: &World) -> Snapshot {
         size: viewer.bounds.map(|(min, max)| max - min),
         anim_error: anim.error.clone(),
         playback: playback(world, anim),
+        guests: world
+            .resource::<Guests>()
+            .0
+            .iter()
+            .map(|guest| GuestState {
+                path: guest.path.clone(),
+                loading: guest.is_loading(),
+                error: guest.error.clone(),
+            })
+            .collect(),
         ..default()
     };
+    let pointing = world.resource::<Pointing>();
+    let places = places(world);
+    out.spots = places.iter().map(|&place| pointing.spots[place]).collect();
+    out.pointed = pointing
+        .found
+        .and_then(|(place, id)| Some((places.iter().position(|&other| other == place)?, id)));
     if let Some(gltf) = gltf {
         out.scenes = (0..gltf.scenes.len())
             .map(|i| {
@@ -482,7 +529,7 @@ fn snapshot(world: &World) -> Snapshot {
 fn playback(world: &World, anim: &ModelAnim) -> Option<Playback> {
     let playing = anim.playing.as_ref()?;
     let active = anim
-        .players
+        .driving
         .first()
         .and_then(|&entity| world.get::<AnimationPlayer>(entity))
         .and_then(|player| player.animation(playing.node));

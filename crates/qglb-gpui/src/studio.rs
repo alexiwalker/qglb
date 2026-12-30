@@ -442,7 +442,7 @@ fn pose(world: &mut World, station: &Station) {
     }
     let Some(job) = &station.job else { return };
     if let (Some(clip), Some(file)) = (&job.id.clip, &station.clip_file)
-        && let Some(asset) = animation::find_clip(world, file, clip.index, job.remap.as_ref())
+        && let Some(asset) = animation::find_clip(world, file, clip.index, &job.fit)
     {
         let half = world
             .resource::<Assets<AnimationClip>>()

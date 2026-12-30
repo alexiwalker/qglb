@@ -38,11 +38,16 @@ pub struct Settings {
     pub show_folders: bool,
     pub show_clips: bool,
     pub clips_beside: bool,
+    /// Whether the tree of bones is open, to the right of the model.
+    pub show_rig: bool,
+    /// Bones by their whole names, with whatever most of them start with.
+    pub full_names: bool,
     /// Sizes of the panes that have been dragged, in pixels.
     pub folders_width: Option<f32>,
     pub models_width: Option<f32>,
     pub clips_height: Option<f32>,
     pub clips_width: Option<f32>,
+    pub rig_width: Option<f32>,
 
     pub drawing: Drawing,
     pub speed: f32,
@@ -69,10 +74,13 @@ impl Default for Settings {
             show_folders: true,
             show_clips: true,
             clips_beside: false,
+            show_rig: false,
+            full_names: false,
             folders_width: None,
             models_width: None,
             clips_height: None,
             clips_width: None,
+            rig_width: None,
             drawing: Drawing::default(),
             speed: 1.,
             looping: true,

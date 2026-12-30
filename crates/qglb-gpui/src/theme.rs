@@ -68,6 +68,9 @@ pub struct Palette {
     /// Lines on the floor.
     pub grid: Rgba,
     pub accent_rgb: Rgba,
+    /// For bones that differ: a colour far from the accent.
+    pub odd: Hsla,
+    pub odd_rgb: Rgba,
 }
 
 impl Global for Palette {}
@@ -127,6 +130,15 @@ impl Palette {
             Backdrop::Dark => [rgb(0x2c2c2e), rgb(0x0b0b0c)],
         };
         let bright = linear(stage[0].g) > 0.18;
+        let warm = rgb(if light { 0xb45309 } else { 0xffa94d });
+        let cool = rgb(if light { 0x0b63c4 } else { 0x5cb8ff });
+        let hue = Hsla::from(accent);
+        // Reds, oranges and yellows lie at both ends of the circle.
+        let odd = if hue.s > 0.1 && (hue.h < 0.2 || hue.h > 0.9) {
+            cool
+        } else {
+            warm
+        };
         Self {
             bg: bg.into(),
             surface: surface.into(),
@@ -154,6 +166,8 @@ impl Palette {
             stage,
             grid: mix(if bright { black } else { white }, 0.4, stage[0]),
             accent_rgb: accent,
+            odd: odd.into(),
+            odd_rgb: odd,
         }
     }
 

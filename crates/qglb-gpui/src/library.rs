@@ -7,7 +7,8 @@
 //! from a top-level scene node down to the animated node. A clip from *another* file can
 //! therefore drive a model if every node it animates exists in the model under the same
 //! names. Exporters often rename the top node, so that one may differ; the clip's ids
-//! are then translated (see [`Remap`]).
+//! are then translated (see [`Fit`]). Clips for other rigs are
+//! up to [`crate::rig`].
 
 use std::{
     cmp::Ordering,
@@ -22,9 +23,10 @@ use std::{
     time::SystemTime,
 };
 
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use bevy::animation::AnimationTargetId;
 
-use crate::bridge::Remap;
+use crate::{bridge::Fit, rig::Rig};
 
 /// Folders are searched up to this many entries, in case someone opens `/`.
 const MAX_ENTRIES: usize = 300_000;
@@ -49,6 +51,7 @@ pub struct ModelFile {
     pub triangles: usize,
     pub joints: usize,
     pub clips: Vec<Clip>,
+    pub rig: Rig,
     ids: HashSet<AnimationTargetId>,
     by_tail: HashMap<u64, AnimationTargetId>,
 }
@@ -64,19 +67,19 @@ impl ModelFile {
     }
 
     /// Whether `clip` can drive this model and, if so, what has to be translated.
-    pub fn fit(&self, clip: &Clip) -> Option<Option<Remap>> {
+    pub fn fit(&self, clip: &Clip) -> Option<Fit> {
         if self.joints == 0 && self.clips.is_empty() {
             return None;
         }
         if clip.targets.iter().all(|(id, _)| self.ids.contains(id)) {
-            return Some(None);
+            return Some(Fit::Same);
         }
         let map: Option<HashMap<_, _>> = clip
             .targets
             .iter()
             .map(|(id, tail)| Some((*id, *self.by_tail.get(tail)?)))
             .collect();
-        map.map(|map| Some(Arc::new(map)))
+        map.map(|map| Fit::Renamed(Arc::new(map)))
     }
 }
 
@@ -319,6 +322,33 @@ fn read_parts(path: &Path, whole: bool) -> Option<(Vec<u8>, Vec<u8>)> {
     }
 }
 
+/// A file with all of its data, if that is complete.
+pub fn read_document(path: &Path) -> Option<(gltf::Document, Vec<Vec<u8>>)> {
+    let (json, mut binary) = read_parts(path, true)?;
+    let doc = gltf::Gltf::from_slice_without_validation(&json)
+        .ok()?
+        .document;
+    let mut buffers = Vec::new();
+    for buffer in doc.buffers() {
+        buffers.push(match buffer.source() {
+            gltf::buffer::Source::Bin => std::mem::take(&mut binary),
+            gltf::buffer::Source::Uri(uri) => match uri.strip_prefix("data:") {
+                Some(data) => BASE64_STANDARD.decode(data.split_once(',')?.1).ok()?,
+                None => std::fs::read(path.parent()?.join(uri)).ok()?,
+            },
+        });
+    }
+    // The readers trust what the file says, so check that the data is all there.
+    let complete = doc
+        .buffers()
+        .zip(&buffers)
+        .all(|(b, d)| d.len() >= b.length())
+        && doc.views().all(|v| {
+            v.offset() + v.length() <= buffers.get(v.buffer().index()).map_or(0, Vec::len)
+        });
+    complete.then_some((doc, buffers))
+}
+
 fn read_model(path: &Path, bytes: u64, modified: Option<SystemTime>) -> Option<ModelFile> {
     let (json, _) = read_parts(path, false)?;
     let doc = gltf::Gltf::from_slice_without_validation(&json).ok()?;
@@ -329,6 +359,7 @@ fn read_model(path: &Path, bytes: u64, modified: Option<SystemTime>) -> Option<M
         triangles: 0,
         joints: doc.skins().map(|s| s.joints().count()).max().unwrap_or(0),
         clips: Vec::new(),
+        rig: Rig::read(&doc),
         ids: HashSet::new(),
         by_tail: HashMap::new(),
     };
@@ -382,7 +413,15 @@ fn read_model(path: &Path, bytes: u64, modified: Option<SystemTime>) -> Option<M
         }
     }
     file.ids = nodes.values().map(|(id, _)| *id).collect();
-    file.by_tail = nodes.values().map(|(id, tail)| (*tail, *id)).collect();
+    // The top nodes themselves have nothing in common but being on top.
+    let mut nothing = DefaultHasher::new();
+    Vec::<String>::new().hash(&mut nothing);
+    let nothing = nothing.finish();
+    file.by_tail = nodes
+        .values()
+        .filter(|(_, tail)| *tail != nothing)
+        .map(|(id, tail)| (*tail, *id))
+        .collect();
 
     let alone = doc.animations().len() == 1;
     for animation in doc.animations() {
@@ -431,33 +470,9 @@ pub struct Wave {
 /// The waves of all clips in a file, by index.
 pub fn waves(path: &Path) -> HashMap<usize, Wave> {
     let mut out = HashMap::new();
-    let Some((json, binary)) = read_parts(path, true) else {
+    let Some((doc, buffers)) = read_document(path) else {
         return out;
     };
-    let Ok(doc) = gltf::Gltf::from_slice_without_validation(&json) else {
-        return out;
-    };
-    let buffers: Vec<Vec<u8>> = doc
-        .buffers()
-        .map(|buffer| match buffer.source() {
-            gltf::buffer::Source::Bin => binary.clone(),
-            gltf::buffer::Source::Uri(uri) => path
-                .parent()
-                .and_then(|dir| std::fs::read(dir.join(uri)).ok())
-                .unwrap_or_default(),
-        })
-        .collect();
-    // The reader trusts what the file says, so check that the data is all there.
-    let complete = doc
-        .buffers()
-        .zip(&buffers)
-        .all(|(b, d)| d.len() >= b.length())
-        && doc.views().all(|v| {
-            v.offset() + v.length() <= buffers.get(v.buffer().index()).map_or(0, Vec::len)
-        });
-    if !complete {
-        return out;
-    }
     for animation in doc.animations() {
         let mut channels = Vec::new();
         let mut duration = 0.0f32;
@@ -555,8 +570,8 @@ mod tests {
         assert_eq!(clip.label, "Idle");
         assert_eq!(clip.duration, 1.5);
         assert_eq!(clips.triangles, 0, "colliders aren't something to look at");
-        assert!(matches!(same.fit(clip), Some(None)));
-        assert!(matches!(renamed.fit(clip), Some(Some(_))));
+        assert!(matches!(same.fit(clip), Some(Fit::Same)));
+        assert!(matches!(renamed.fit(clip), Some(Fit::Renamed(_))));
         assert_eq!(library_files.len(), 3);
     }
 }

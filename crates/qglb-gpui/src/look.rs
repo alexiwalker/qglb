@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use bevy::{
+    animation::AnimationTargetId,
     asset::embedded_asset,
     camera::visibility::RenderLayers,
     light::{
@@ -18,8 +19,9 @@ use bevy::{
 };
 
 use crate::{
-    bridge::{Drawing, Shade},
+    bridge::{Drawing, MOST_MODELS, Marks, Shade, cells},
     camera::OrbitCamera,
+    guests::{self, Follower, Guests, Place, stand},
     model::{Helper, Viewer, descendants},
 };
 
@@ -31,10 +33,30 @@ pub struct Look {
     pub drawing: Drawing,
     pub accent: Color,
     pub grid: Color,
+    /// For bones that one of the compared models lacks.
+    pub odd: Color,
     /// Set when the materials of the model have to be looked at again.
     pub stale: bool,
     pub edges: HashMap<AssetId<Mesh>, Vec<[Vec3; 2]>>,
 }
+
+/// Finds bones for the pointer, and the other way round. Arrays go by [`Place`].
+#[derive(Resource, Default)]
+pub struct Pointing {
+    pub marks: [Marks; MOST_MODELS],
+    pub at: Option<Vec2>,
+    /// Where the bones to point out are, in parts of the viewport's size.
+    pub spots: [Option<Vec2>; MOST_MODELS],
+    pub found: Option<(usize, AnimationTargetId)>,
+}
+
+/// Lines for the models next to the open one, each on its own layer.
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct Lines1;
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct Lines2;
+#[derive(Default, Reflect, GizmoConfigGroup)]
+struct Lines3;
 
 #[derive(Clone, Copy, Default, Debug, ShaderType)]
 struct FloorUniform {
@@ -113,16 +135,35 @@ impl Plugin for LookPlugin {
         ))
         .insert_resource(DirectionalLightShadowMap { size: 2048 })
         .init_resource::<Look>()
+        .init_resource::<Pointing>()
+        .init_gizmo_group::<Lines1>()
+        .init_gizmo_group::<Lines2>()
+        .init_gizmo_group::<Lines3>()
         .add_systems(Startup, set_up)
         .add_systems(
             Update,
             (spin, place_floor, place_light)
                 .chain()
-                .before(crate::camera::apply_orbit),
+                .before(guests::follow_camera),
         )
         .add_systems(
             PostUpdate,
-            (draw_bones, draw_helpers).after(TransformSystems::Propagate),
+            (
+                find_bones,
+                (
+                    draw_bones::<DefaultGizmoConfigGroup, 0>,
+                    draw_bones::<Lines1, 1>,
+                    draw_bones::<Lines2, 2>,
+                    draw_bones::<Lines3, 3>,
+                ),
+                (
+                    draw_helpers::<DefaultGizmoConfigGroup, 0>,
+                    draw_helpers::<Lines1, 1>,
+                    draw_helpers::<Lines2, 2>,
+                    draw_helpers::<Lines3, 3>,
+                ),
+            )
+                .after(TransformSystems::Propagate),
         );
     }
 }
@@ -135,9 +176,16 @@ fn set_up(
     mut normals: ResMut<Assets<NormalsMaterial>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let (config, _) = gizmos.config_mut::<DefaultGizmoConfigGroup>();
-    config.depth_bias = -1.0;
-    config.line.width = 1.6;
+    fn lines<G: GizmoConfigGroup>(gizmos: &mut GizmoConfigStore, place: usize) {
+        let (config, _) = gizmos.config_mut::<G>();
+        config.depth_bias = -1.0;
+        config.line.width = 1.6;
+        config.render_layers = guests::layer(place);
+    }
+    lines::<DefaultGizmoConfigGroup>(&mut gizmos, 0);
+    lines::<Lines1>(&mut gizmos, 1);
+    lines::<Lines2>(&mut gizmos, 2);
+    lines::<Lines3>(&mut gizmos, 3);
 
     commands.insert_resource(Plain {
         clay: materials.add(StandardMaterial {
@@ -149,22 +197,34 @@ fn set_up(
         }),
         normals: normals.add(NormalsMaterial {}),
     });
-    commands.spawn((
-        Floor,
-        Mesh3d(meshes.add(Plane3d::new(Vec3::Y, Vec2::ONE))),
-        MeshMaterial3d(floors.add(FloorMaterial::default())),
-        NotShadowCaster,
-        Visibility::Hidden,
-    ));
-    commands.spawn((
-        KeyLight,
-        DirectionalLight {
-            illuminance: 7_000.0,
-            shadow_maps_enabled: true,
-            ..default()
-        },
-        Transform::from_xyz(1.6, 3.0, 2.0).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
+    let plane = meshes.add(Plane3d::new(Vec3::Y, Vec2::ONE));
+    for place in 0..MOST_MODELS {
+        commands.spawn((
+            Floor,
+            Place(place),
+            guests::layer(place),
+            Mesh3d(plane.clone()),
+            MeshMaterial3d(floors.add(FloorMaterial::default())),
+            NotShadowCaster,
+            Visibility::Hidden,
+        ));
+        commands.spawn((
+            KeyLight,
+            Place(place),
+            guests::layer(place),
+            if place == 0 {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            },
+            DirectionalLight {
+                illuminance: 7_000.0,
+                shadow_maps_enabled: true,
+                ..default()
+            },
+            Transform::from_xyz(1.6, 3.0, 2.0).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+    }
 }
 
 /// Light that comes from everywhere, a little more from above.
@@ -192,7 +252,11 @@ pub fn fill_light(layers: RenderLayers) -> impl Bundle {
     )
 }
 
-fn spin(look: Res<Look>, time: Res<Time<Virtual>>, mut cameras: Query<&mut OrbitCamera>) {
+fn spin(
+    look: Res<Look>,
+    time: Res<Time<Virtual>>,
+    mut cameras: Query<&mut OrbitCamera, Without<Follower>>,
+) {
     if look.drawing.spin {
         for mut orbit in &mut cameras {
             orbit.yaw += time.delta_secs() * 0.5;
@@ -213,8 +277,10 @@ fn round_step(size: f32) -> f32 {
 fn place_floor(
     look: Res<Look>,
     viewer: Res<Viewer>,
+    guests: Res<Guests>,
     mut floors: Query<
         (
+            &Place,
             &mut Transform,
             &mut Visibility,
             &MeshMaterial3d<FloorMaterial>,
@@ -223,46 +289,46 @@ fn place_floor(
     >,
     mut materials: ResMut<Assets<FloorMaterial>>,
 ) {
-    if !look.is_changed() && !viewer.is_changed() {
+    if !look.is_changed() && !viewer.is_changed() && !guests.is_changed() {
         return;
     }
-    let Ok((mut transform, mut visibility, material)) = floors.single_mut() else {
-        return;
-    };
-    let Some((min, max)) = viewer.bounds.filter(|_| viewer.root.is_some()) else {
-        *visibility = Visibility::Hidden;
-        return;
-    };
-    let size = (max - min).max_element().max(1e-4);
-    // Characters stand on the origin, even in a clip that starts in mid-air.
-    let height = max.y - min.y;
-    let ground = if min.y.abs() < height * 0.2 {
-        0.0f32.min(min.y)
-    } else {
-        min.y
-    };
-    let reach = size * 6.0;
-    let center = Vec3::new(
-        (min.x + max.x) * 0.5,
-        ground - size * 0.001,
-        (min.z + max.z) * 0.5,
-    );
-    let step = round_step(size * 0.3);
-    *transform = Transform::from_translation(center).with_scale(Vec3::splat(reach));
-    *visibility = Visibility::Inherited;
-    if let Some(mut material) = materials.get_mut(&material.0) {
-        material.floor = FloorUniform {
-            ink: look.grid.to_linear().to_vec4(),
-            // Lines run through the origin, not through the middle of the model.
-            center: Vec3::new(
-                (center.x / (step * 5.0)).round() * step * 5.0,
-                center.y,
-                (center.z / (step * 5.0)).round() * step * 5.0,
-            ),
-            step,
-            reach,
-            lines: if look.drawing.grid { 1.0 } else { 0.0 },
+    for (place, mut transform, mut visibility, material) in &mut floors {
+        let bounds = stand(place.0, &viewer, &guests).and_then(|stand| stand.bounds);
+        let Some((min, max)) = bounds else {
+            *visibility = Visibility::Hidden;
+            continue;
         };
+        let size = (max - min).max_element().max(1e-4);
+        // Characters stand on the origin, even in a clip that starts in mid-air.
+        let height = max.y - min.y;
+        let ground = if min.y.abs() < height * 0.2 {
+            0.0f32.min(min.y)
+        } else {
+            min.y
+        };
+        let reach = size * 6.0;
+        let center = Vec3::new(
+            (min.x + max.x) * 0.5,
+            ground - size * 0.001,
+            (min.z + max.z) * 0.5,
+        );
+        let step = round_step(size * 0.3);
+        *transform = Transform::from_translation(center).with_scale(Vec3::splat(reach));
+        *visibility = Visibility::Inherited;
+        if let Some(mut material) = materials.get_mut(&material.0) {
+            material.floor = FloorUniform {
+                ink: look.grid.to_linear().to_vec4(),
+                // Lines run through the origin, not through the middle of the model.
+                center: Vec3::new(
+                    (center.x / (step * 5.0)).round() * step * 5.0,
+                    center.y,
+                    (center.z / (step * 5.0)).round() * step * 5.0,
+                ),
+                step,
+                reach,
+                lines: if look.drawing.grid { 1.0 } else { 0.0 },
+            };
+        }
     }
 }
 
@@ -270,17 +336,28 @@ fn place_floor(
 fn place_light(
     mut commands: Commands,
     viewer: Res<Viewer>,
-    cameras: Query<Ref<OrbitCamera>>,
-    mut lights: Query<(Entity, &mut DirectionalLight), With<KeyLight>>,
+    guests: Res<Guests>,
+    cameras: Query<(&Place, Ref<OrbitCamera>)>,
+    mut lights: Query<(Entity, &Place, &mut DirectionalLight, &mut Visibility), With<KeyLight>>,
 ) {
-    let (Ok(orbit), Some((min, max))) = (cameras.single(), viewer.bounds) else {
-        return;
-    };
-    if !orbit.is_changed() && !viewer.is_changed() {
-        return;
-    }
-    let size = (max - min).length().max(1e-4);
-    for (entity, mut light) in &mut lights {
+    for (entity, place, mut light, mut visibility) in &mut lights {
+        let stand = stand(place.0, &viewer, &guests);
+        if place.0 > 0 {
+            visibility.set_if_neq(match stand {
+                Some(_) => Visibility::Inherited,
+                None => Visibility::Hidden,
+            });
+        }
+        let (Some((_, orbit)), Some((min, max))) = (
+            cameras.iter().find(|(other, _)| *other == place),
+            stand.and_then(|stand| stand.bounds),
+        ) else {
+            continue;
+        };
+        if !orbit.is_changed() && !viewer.is_changed() && !guests.is_changed() {
+            continue;
+        }
+        let size = (max - min).length().max(1e-4);
         light.shadow_depth_bias = size * 0.004;
         light.shadow_normal_bias = 1.2;
         let near = (orbit.radius - size * 1.5).max(orbit.radius * 0.01);
@@ -313,10 +390,19 @@ pub fn apply_look(world: &mut World) {
             config.default_color = accent;
         }
     }
-    let Some(root) = world.resource::<Viewer>().root else {
-        return;
-    };
-    for entity in descendants(world, root) {
+    let mut meshes = Vec::new();
+    for place in 0..MOST_MODELS {
+        let found = stand(
+            place,
+            world.resource::<Viewer>(),
+            world.resource::<Guests>(),
+        );
+        if let Some(stand) = found {
+            let all = descendants(world, stand.root);
+            meshes.extend(all.into_iter().map(|entity| (place, entity)));
+        }
+    }
+    for (place, entity) in meshes {
         if world.get::<Mesh3d>(entity).is_none() {
             continue;
         }
@@ -346,6 +432,11 @@ pub fn apply_look(world: &mut World) {
                     .insert(MeshMaterial3d(material));
             }
         }
+        mesh.insert(if drawing.body {
+            guests::layer(place)
+        } else {
+            RenderLayers::layer(guests::NOWHERE)
+        });
         if drawing.wire {
             mesh.insert(Wireframe);
         } else {
@@ -355,46 +446,120 @@ pub fn apply_look(world: &mut World) {
     }
 }
 
-fn draw_bones(
-    look: Res<Look>,
-    viewer: Res<Viewer>,
-    skins: Query<&SkinnedMesh>,
-    parents: Query<&ChildOf>,
-    places: Query<&GlobalTransform>,
-    mut gizmos: Gizmos,
-) {
-    if !look.drawing.bones || viewer.root.is_none() || viewer.framing.is_some() {
-        return;
-    }
-    let size = viewer.bounds.map_or(1.0, |(min, max)| (max - min).length());
+/// Every joint that a mesh of the model hangs on.
+fn joints_of(root: Entity, skins: &Query<&SkinnedMesh>, parents: &Query<&ChildOf>) -> Vec<Entity> {
     let mut joints: Vec<Entity> = skins
         .iter()
-        .zip(skins.iter().map(|s| s.joints.first().copied()))
-        .filter(|(_, first)| {
-            first.is_some_and(|joint| {
-                parents
-                    .iter_ancestors(joint)
-                    .any(|e| Some(e) == viewer.root)
-            })
+        .filter(|skin| {
+            let first = skin.joints.first();
+            first.is_some_and(|&joint| parents.iter_ancestors(joint).any(|e| e == root))
         })
-        .flat_map(|(skin, _)| skin.joints.iter().copied())
+        .flat_map(|skin| skin.joints.iter().copied())
         .collect();
     joints.sort();
     joints.dedup();
-    let known: HashSet<Entity> = joints.iter().copied().collect();
-    for joint in joints {
-        let Ok(place) = places.get(joint) else {
+    joints
+}
+
+/// Finds the joint under the pointer, and where the marked bones are in the picture.
+#[allow(clippy::too_many_arguments)]
+fn find_bones(
+    mut pointing: ResMut<Pointing>,
+    viewer: Res<Viewer>,
+    guests: Res<Guests>,
+    skins: Query<&SkinnedMesh>,
+    parents: Query<&ChildOf>,
+    bones: Query<(Entity, &AnimationTargetId, &GlobalTransform)>,
+    cameras: Query<(&Place, &Camera, &GlobalTransform), With<OrbitCamera>>,
+) {
+    /// How near the pointer has to be, in pixels.
+    const REACH: f32 = 16.0;
+    let pointing = &mut *pointing;
+    pointing.spots = default();
+    pointing.found = None;
+    let size = viewer.size.as_vec2();
+    let places: Vec<usize> = std::iter::once(0)
+        .chain(guests.0.iter().map(|guest| guest.place))
+        .collect();
+    let mut nearest = REACH;
+    for (&place, cell) in places.iter().zip(cells(places.len(), size.x, size.y)) {
+        let Some(stand) = stand(place, &viewer, &guests).filter(|stand| !stand.framing) else {
             continue;
         };
+        let Some((_, camera, eye)) = cameras.iter().find(|(other, ..)| other.0 == place) else {
+            continue;
+        };
+        let spot = |at: &GlobalTransform| {
+            let ndc = camera.world_to_ndc(eye, at.translation())?;
+            let part = Vec2::new(ndc.x + 1.0, 1.0 - ndc.y) * 0.5;
+            let inside = ndc.z > 0.0 && part.cmpge(Vec2::ZERO).all() && part.cmple(Vec2::ONE).all();
+            inside.then(|| Vec2::from(cell.at) + part * Vec2::from(cell.size))
+        };
+        if let Some(shown) = pointing.marks[place].shown {
+            pointing.spots[place] = bones
+                .iter()
+                .filter(|(_, id, _)| **id == shown)
+                .find(|(bone, ..)| parents.iter_ancestors(*bone).any(|e| e == stand.root))
+                .and_then(|(_, _, at)| spot(at));
+        }
+        let Some(pointer) = pointing.at.filter(|at| cell.contains(at.x, at.y)) else {
+            continue;
+        };
+        for joint in joints_of(stand.root, &skins, &parents) {
+            if let Ok((_, id, at)) = bones.get(joint)
+                && let Some(spot) = spot(at)
+            {
+                let away = ((spot - pointer) * size).length();
+                if away < nearest {
+                    nearest = away;
+                    pointing.found = Some((place, *id));
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_bones<G: GizmoConfigGroup, const PLACE: usize>(
+    look: Res<Look>,
+    pointing: Res<Pointing>,
+    viewer: Res<Viewer>,
+    guests: Res<Guests>,
+    skins: Query<&SkinnedMesh>,
+    parents: Query<&ChildOf>,
+    bones: Query<(&GlobalTransform, Option<&AnimationTargetId>)>,
+    mut gizmos: Gizmos<G>,
+) {
+    let marks = &pointing.marks[PLACE];
+    let Some(stand) = stand(PLACE, &viewer, &guests).filter(|stand| !stand.framing) else {
+        return;
+    };
+    if !look.drawing.bones {
+        return;
+    }
+    let size = stand.bounds.map_or(1.0, |(min, max)| (max - min).length());
+    let joints = joints_of(stand.root, &skins, &parents);
+    let known: HashSet<Entity> = joints.iter().copied().collect();
+    for joint in joints {
+        let Ok((place, id)) = bones.get(joint) else {
+            continue;
+        };
+        let odd = id.is_some_and(|id| marks.odd.contains(id));
+        let ink = if odd { look.odd } else { look.accent };
+        let shown = id.is_some() && marks.shown.as_ref() == id;
         let at = place.translation();
         gizmos
-            .sphere(Isometry3d::from_translation(at), size * 0.005, look.accent)
-            .resolution(8);
+            .sphere(
+                Isometry3d::from_translation(at),
+                size * if shown { 0.014 } else { 0.005 },
+                ink,
+            )
+            .resolution(if shown { 20 } else { 8 });
         if let Ok(parent) = parents.get(joint)
             && known.contains(&parent.parent())
-            && let Ok(parent) = places.get(parent.parent())
+            && let Ok((parent, _)) = bones.get(parent.parent())
         {
-            gizmos.line(parent.translation(), at, look.accent);
+            gizmos.line(parent.translation(), at, ink);
         }
     }
 }
@@ -441,27 +606,28 @@ fn outline(mesh: &Mesh) -> Vec<[Vec3; 2]> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_helpers(
+fn draw_helpers<G: GizmoConfigGroup, const PLACE: usize>(
     mut look: ResMut<Look>,
     viewer: Res<Viewer>,
+    guests: Res<Guests>,
     helpers: Query<Entity, With<Helper>>,
     kids: Query<&Children>,
     parents: Query<&ChildOf>,
     solids: Query<(&Mesh3d, &GlobalTransform)>,
     meshes: Res<Assets<Mesh>>,
-    mut gizmos: Gizmos,
+    mut gizmos: Gizmos<G>,
 ) {
-    if !look.drawing.helpers || viewer.framing.is_some() {
+    if !look.drawing.helpers {
         return;
     }
+    let Some(stand) = stand(PLACE, &viewer, &guests).filter(|stand| !stand.framing) else {
+        return;
+    };
     // Drawing must not count as a change of the look.
     let look = look.bypass_change_detection();
     let mut seen = HashSet::new();
     for helper in &helpers {
-        if !parents
-            .iter_ancestors(helper)
-            .any(|e| Some(e) == viewer.root)
-        {
+        if !parents.iter_ancestors(helper).any(|e| e == stand.root) {
             continue;
         }
         for entity in std::iter::once(helper).chain(kids.iter_descendants(helper)) {

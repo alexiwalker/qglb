@@ -24,7 +24,7 @@ use gpui_kit::{
 
 use super::{Workspace, parts::*, topbar::stage_fill};
 use crate::{
-    bridge::{PictureId, PictureJob},
+    bridge::{Fit, PictureId, PictureJob},
     library::{ModelFile, file_name, natural},
 };
 
@@ -355,13 +355,47 @@ impl Workspace {
                 model: file.path.clone(),
                 clip: None,
             },
-            remap: None,
+            fit: Fit::Same,
         };
         let image = self.picture(job.clone());
         let bounds = Rc::new(Cell::new(Bounds::default()));
         let measured = bounds.clone();
         let open = file.path.clone();
+        let beside = self.guests.contains(&file.path);
+        let name = gpui_kit::SharedString::from(format!("card {}", file.path.display()));
+        let other = file.path.clone();
+        let compare = (self.model.is_some() && !on && file.joints > 0).then(|| {
+            div()
+                .absolute()
+                .right(px(5.))
+                .top(px(5.))
+                .rounded(px(6.))
+                .bg(p.surface)
+                .when(!beside, |button| {
+                    button
+                        .invisible()
+                        .group_hover(name.clone(), |button| button.visible())
+                })
+                .child(
+                    small_tool(
+                        "compare",
+                        if beside { IconName::X } else { IconName::Plus },
+                        if beside {
+                            "Stop comparing"
+                        } else {
+                            "Compare with the open model"
+                        },
+                        p.text,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_guest(other.clone(), cx);
+                    })),
+                )
+        });
         v_flex()
+            .group(name)
             .id(gpui_kit::SharedString::from(
                 file.path.display().to_string(),
             ))
@@ -372,9 +406,9 @@ impl Workspace {
             .rounded(px(10.))
             .bg(p.surface)
             .border(px(if on { 2. } else { 1. }))
-            .border_color(if on { p.accent } else { p.line })
+            .border_color(if on || beside { p.accent } else { p.line })
             .cursor_pointer()
-            .when(!on, |card| {
+            .when(!on && !beside, |card| {
                 card.hover(move |card| card.border_color(p.muted))
             })
             .child(
@@ -390,7 +424,8 @@ impl Workspace {
                         canvas(move |bounds, _, _| measured.set(bounds), |_, _, _, _| ())
                             .absolute()
                             .size_full(),
-                    ),
+                    )
+                    .children(compare),
             )
             .child(
                 v_flex()
