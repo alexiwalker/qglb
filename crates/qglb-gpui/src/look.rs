@@ -75,7 +75,7 @@ pub struct FloorMaterial {
 
 impl Material for FloorMaterial {
     fn fragment_shader() -> ShaderRef {
-        "embedded://qglb_gpui/grid.wesl".into()
+        "embedded://qglb/grid.wesl".into()
     }
 
     fn alpha_mode(&self) -> AlphaMode {
@@ -92,7 +92,7 @@ pub struct NormalsMaterial {}
 
 impl Material for NormalsMaterial {
     fn fragment_shader() -> ShaderRef {
-        "embedded://qglb_gpui/normals.wesl".into()
+        "embedded://qglb/normals.wesl".into()
     }
 
     fn specialize(

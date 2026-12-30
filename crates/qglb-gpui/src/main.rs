@@ -1,6 +1,6 @@
-//! qglb-gpui — a minimal glTF / GLB viewer: gpui for the interface, Bevy for the model.
+//! qglb — a minimal glTF / GLB viewer: gpui for the interface, Bevy for the model.
 //!
-//! Usage: `qglb-gpui [path/to/model.glb | path/to/folder]`
+//! Usage: `qglb [path/to/model.glb | path/to/folder]`
 
 mod animation;
 mod bridge;
@@ -27,7 +27,7 @@ use gpui_kit::{
     px, size,
 };
 
-const APP_ID: &str = "qglb-gpui";
+const APP_ID: &str = "qglb";
 
 icon_assets!(
     AppIcons,

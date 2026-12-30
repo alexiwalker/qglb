@@ -5,6 +5,11 @@ edition = "2024"
 # gpui needs features stabilised in this release.
 rust-version = "1.101"
 
+# Installed as plain `qglb`. The shader paths in look.rs start with this name.
+[[bin]]
+name = "qglb"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
