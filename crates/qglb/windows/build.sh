@@ -7,5 +7,5 @@
 # The first run downloads Microsoft's libraries, whose licence cargo-xwin accepts for you.
 set -e
 cd "$(dirname "$0")/../../.."
-cargo xwin build --release -p qglb-gpui --target x86_64-pc-windows-msvc
+cargo xwin build --release -p qglb --target x86_64-pc-windows-msvc
 echo "Done: $PWD/target/x86_64-pc-windows-msvc/release/qglb.exe"

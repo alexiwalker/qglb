@@ -1,654 +1,1479 @@
-//! egui panels: folder browser (left), glTF structure (right), viewport in between.
+//! The window: folders, the models in them, the open model and its animations.
 
-use bevy::{
-    animation::{ActiveAnimation, RepeatAnimation},
-    camera::Viewport, gltf::Gltf, prelude::*, window::PrimaryWindow,
+mod bones;
+mod clips;
+mod folders;
+mod models;
+mod parts;
+mod scene;
+mod stage;
+mod topbar;
+
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
 };
-use bevy_egui::{
-    EguiContexts,
-    egui::{self, LayerId, RichText, Ui, UiBuilder, collapsing_header::CollapsingState},
+
+use bevy::prelude::{Entity as NodeId, Vec2};
+use gpui_kit::{
+    App, AppContext as _, Bounds, Context, Div, Entity, ExternalPaths, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyBinding, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, PathPromptOptions, Pixels, Point, Render, RenderImage, Styled as _,
+    Subscription, WeakEntity, Window, canvas,
+    component::{
+        VirtualListScrollHandle,
+        input::{InputEvent, InputState},
+        slider::{SliderEvent, SliderState},
+        v_flex,
+    },
+    div,
+    prelude::FluentBuilder as _,
+    px,
 };
 
 use crate::{
-    animation::{AnimLibrary, ModelAnim},
-    browser::Browser,
-    camera::{OrbitCamera, ViewportRect},
-    model::Viewer,
+    bridge::{
+        ClipId, Command, Fit, Marks, PICTURE_SIZE, Picture, PictureId, PictureJob, Shared, Snapshot,
+    },
+    library::{self, Clip, Library, ModelFile, Wave, file_name, is_model_file, stem},
+    rig::{self, Adaptation, Pairing, Relation},
+    settings::{Settings, Source},
+    theme::Palette,
+    viewport::Viewport,
 };
+use clips::ClipLists;
+use parts::palette;
 
-type NodeData<'a> = (
-    Option<&'a Name>,
-    Option<&'a Children>,
-    Has<Mesh3d>,
-    Has<PointLight>,
-    Has<SpotLight>,
-    Has<DirectionalLight>,
-    Has<Camera>,
+gpui_kit::actions!(
+    viewer,
+    [
+        NextClip,
+        PreviousClip,
+        NextModel,
+        PreviousModel,
+        TogglePlaying,
+        FrameModel,
+        LargeView,
+        ToggleClips,
+        ToggleRig,
+        ToggleGrid,
+        ToggleBones,
+        ToggleWire,
+        ParentFolder,
+        OpenFolder,
+        Rescan,
+        LeaveField
+    ]
 );
 
-#[allow(clippy::too_many_arguments)]
-pub fn ui_system(
-    mut contexts: EguiContexts,
-    mut browser: ResMut<Browser>,
-    mut viewer: ResMut<Viewer>,
-    mut viewport_rect: ResMut<ViewportRect>,
-    gltfs: Res<Assets<Gltf>>,
-    nodes: Query<NodeData>,
-    mut visibility: Query<&mut Visibility>,
-    mut camera: Single<&mut Camera, With<OrbitCamera>>,
-    window: Single<&Window, With<PrimaryWindow>>,
-    mut anim: ResMut<ModelAnim>,
-    library: Res<AnimLibrary>,
-    mut players: Query<&mut AnimationPlayer>,
-    clips: Res<Assets<AnimationClip>>,
-) -> Result {
-    let ctx = contexts.ctx_mut()?;
-    let mut root_ui = Ui::new(
-        ctx.clone(),
-        "root".into(),
-        UiBuilder::new()
-            .layer_id(LayerId::background())
-            .max_rect(ctx.viewport_rect()),
-    );
-
-    let left = egui::Panel::left("browser")
-        .resizable(true)
-        .default_size(240.0)
-        .show(&mut root_ui, |ui| browser_panel(ui, &mut browser, &mut viewer))
-        .response
-        .rect;
-
-    let right = egui::Panel::right("structure")
-        .resizable(true)
-        .default_size(300.0)
-        .show(&mut root_ui, |ui| {
-            structure_panel(
-                ui,
-                &mut viewer,
-                &gltfs,
-                &nodes,
-                &mut visibility,
-                &mut AnimUi {
-                    anim: &mut anim,
-                    library: &library,
-                    browser: &browser,
-                    players: &mut players,
-                    clips: &clips,
-                },
-            )
-        })
-        .response
-        .rect;
-
-    // Status overlay in the viewport.
-    let full = ctx.viewport_rect();
-    let view = egui::Rect::from_min_max(
-        egui::pos2(left.right(), full.top()),
-        egui::pos2(right.left(), full.bottom()),
-    );
-    if let Some(msg) = viewport_message(&viewer) {
-        egui::Area::new("status".into())
-            .fixed_pos(view.left_top() + egui::vec2(12.0, 10.0))
-            .order(egui::Order::Background)
-            .show(ctx, |ui| ui.label(msg));
-    }
-
-    // Fit the 3D camera to the gap between the panels.
-    viewport_rect.0 = Some(Rect::new(view.left(), view.top(), view.right(), view.bottom()));
-    let scale = window.scale_factor();
-    let win = UVec2::new(window.physical_width(), window.physical_height());
-    let pos = UVec2::new((view.left() * scale) as u32, (view.top() * scale) as u32).min(win);
-    let size = UVec2::new(
-        ((view.width() * scale) as u32).min(win.x - pos.x),
-        ((view.height() * scale) as u32).min(win.y - pos.y),
-    );
-    if size.x > 0 && size.y > 0 {
-        camera.viewport = Some(Viewport {
-            physical_position: pos,
-            physical_size: size,
-            ..default()
-        });
-    }
-    Ok(())
+pub fn init(cx: &mut App) {
+    let context = Some("Viewer");
+    cx.bind_keys([
+        KeyBinding::new("down", NextClip, context),
+        KeyBinding::new("up", PreviousClip, context),
+        KeyBinding::new("right", NextModel, context),
+        KeyBinding::new("left", PreviousModel, context),
+        KeyBinding::new("space", TogglePlaying, context),
+        KeyBinding::new("f", FrameModel, context),
+        KeyBinding::new("v", LargeView, context),
+        KeyBinding::new("a", ToggleClips, context),
+        KeyBinding::new("r", ToggleRig, context),
+        KeyBinding::new("g", ToggleGrid, context),
+        KeyBinding::new("b", ToggleBones, context),
+        KeyBinding::new("w", ToggleWire, context),
+        KeyBinding::new("backspace", ParentFolder, context),
+        KeyBinding::new("escape", LeaveField, None),
+        KeyBinding::new("ctrl-o", OpenFolder, None),
+        KeyBinding::new("f5", Rescan, None),
+    ]);
 }
 
-fn viewport_message(viewer: &Viewer) -> Option<RichText> {
-    if let Some(err) = &viewer.error {
-        return Some(RichText::new(format!("⚠ {err}")).color(egui::Color32::LIGHT_RED));
-    }
-    if viewer.current_file.is_none() {
-        return Some(RichText::new("Select a .glb / .gltf file on the left, or drop one here"));
-    }
-    if viewer.needs_spawn {
-        return Some(RichText::new("Loading…"));
-    }
-    None
+const TOP_BAR: f32 = 44.;
+/// Recent folders that are remembered.
+const RECENT: usize = 8;
+/// Pictures kept, at a quarter of a megabyte each.
+const PICTURES: usize = 400;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Menu {
+    Subfolders,
+    View,
+    Theme,
+    Sources,
+    Compare,
+    /// The bones to choose from, in a row and a column of the rig.
+    Pair(usize, usize),
 }
 
-fn browser_panel(ui: &mut Ui, browser: &mut Browser, viewer: &mut Viewer) {
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        let parent = browser.dir.parent().map(|p| p.to_path_buf());
-        if ui
-            .add_enabled(parent.is_some(), egui::Button::new("⬆"))
-            .on_hover_text("Parent folder")
-            .clicked()
-            && let Some(parent) = parent
-        {
-            browser.navigate(parent);
-        }
-        if ui.button("⟳").on_hover_text("Refresh").clicked() {
-            browser.refresh();
-        }
-        let name = browser
-            .dir
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| browser.dir.display().to_string());
-        ui.strong(name).on_hover_text(browser.dir.display().to_string());
-    });
-    ui.separator();
-
-    if let Some(err) = &browser.error {
-        ui.colored_label(egui::Color32::LIGHT_RED, err);
-    }
-
-    // Up/Down steps through the model files in this folder (skipping sub-folders).
-    let active = viewer
-        .pending_load
-        .clone()
-        .or_else(|| viewer.current_file.clone());
-    let mut scroll_to_active = false;
-    if !ui.ctx().egui_wants_keyboard_input() {
-        let step = ui.input_mut(|i| {
-            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
-                1
-            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
-                -1
-            } else {
-                0
-            }
-        });
-        if step != 0 {
-            let files: Vec<_> = browser.entries.iter().filter(|e| !e.is_dir).collect();
-            let current = files.iter().position(|e| Some(&e.path) == active.as_ref());
-            let next = match current {
-                Some(i) => i.saturating_add_signed(step).min(files.len().saturating_sub(1)),
-                None if step > 0 => 0,
-                None => files.len().saturating_sub(1),
-            };
-            if let Some(entry) = files.get(next)
-                && Some(&entry.path) != active.as_ref()
-            {
-                viewer.pending_load = Some(entry.path.clone());
-                scroll_to_active = true;
-            }
-        }
-    }
-    let active = viewer
-        .pending_load
-        .clone()
-        .or_else(|| viewer.current_file.clone());
-
-    let mut navigate_to = None;
-    egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-        if browser.entries.is_empty() && browser.error.is_none() {
-            ui.weak("No folders or glTF files here");
-        }
-        for entry in &browser.entries {
-            if entry.is_dir {
-                if ui
-                    .selectable_label(false, format!("📁 {}", entry.name))
-                    .clicked()
-                {
-                    navigate_to = Some(entry.path.clone());
-                }
-            } else {
-                let selected = active.as_ref() == Some(&entry.path);
-                let response = ui.selectable_label(selected, format!("🗋 {}", entry.name));
-                if selected && scroll_to_active {
-                    response.scroll_to_me(None);
-                }
-                if response.clicked() && !selected {
-                    viewer.pending_load = Some(entry.path.clone());
-                }
-            }
-        }
-    });
-    if let Some(dir) = navigate_to {
-        browser.navigate(dir);
-    }
+/// A bone that was made to go with one of the open model's by hand.
+struct HandPair {
+    main: PathBuf,
+    guest: PathBuf,
+    bone: usize,
+    follower: Option<usize>,
 }
 
-fn structure_panel(
-    ui: &mut Ui,
-    viewer: &mut Viewer,
-    gltfs: &Assets<Gltf>,
-    nodes: &Query<NodeData>,
-    visibility: &mut Query<&mut Visibility>,
-    anim_ui: &mut AnimUi,
-) {
-    ui.add_space(4.0);
-    let Some(gltf) = viewer.gltf.as_ref().and_then(|h| gltfs.get(h)) else {
-        ui.weak("No model loaded");
-        return;
-    };
-
-    if let Some(file) = viewer.current_file.as_ref().and_then(|f| f.file_name()) {
-        ui.strong(file.to_string_lossy());
-    }
-    egui::Grid::new("stats").num_columns(2).show(ui, |ui| {
-        for (label, n) in [
-            ("Scenes", gltf.scenes.len()),
-            ("Nodes", gltf.nodes.len()),
-            ("Meshes", gltf.meshes.len()),
-            ("Materials", gltf.materials.len()),
-            ("Skins", gltf.skins.len()),
-            ("Animations", gltf.animations.len()),
-        ] {
-            ui.weak(label);
-            ui.label(n.to_string());
-            ui.end_row();
-        }
-    });
-
-    // Scene picker (only interesting when the file has more than one).
-    if gltf.scenes.len() > 1 {
-        let current = viewer.scene_index.unwrap_or(0);
-        let scene_name = |i: usize| {
-            gltf.named_scenes
-                .iter()
-                .find(|(_, h)| **h == gltf.scenes[i])
-                .map(|(n, _)| format!("{i}: {n}"))
-                .unwrap_or_else(|| format!("Scene {i}"))
-        };
-        let mut picked = current;
-        egui::ComboBox::from_label("Scene")
-            .selected_text(scene_name(current))
-            .show_ui(ui, |ui| {
-                for i in 0..gltf.scenes.len() {
-                    ui.selectable_value(&mut picked, i, scene_name(i));
-                }
-            });
-        if picked != current {
-            viewer.select_scene(picked);
-        }
-    }
-
-    ui.separator();
-    animation_section(ui, viewer, gltf, anim_ui);
-
-    ui.separator();
-    let Some(root) = viewer.root else {
-        return;
-    };
-    let top: Vec<Entity> = nodes
-        .get(root)
-        .ok()
-        .and_then(|n| n.1)
-        .map(|c| c.iter().collect())
-        .unwrap_or_default();
-
-    ui.horizontal(|ui| {
-        if ui.small_button("Show all").clicked() {
-            set_all(root, nodes, visibility, Visibility::Inherited);
-        }
-        if ui.small_button("Hide all").clicked() {
-            set_all(root, nodes, visibility, Visibility::Hidden);
-        }
-        if ui.small_button("Frame (F)").clicked() {
-            viewer.framing_wait = Some(0);
-        }
-    });
-
-    egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-        if top.is_empty() {
-            ui.weak("Scene is empty (or still spawning)");
-        }
-        for entity in top {
-            node_ui(ui, entity, nodes, visibility, true, 0);
-        }
-    });
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Clips,
+    Scene,
 }
 
-fn node_ui(
-    ui: &mut Ui,
-    entity: Entity,
-    nodes: &Query<NodeData>,
-    visibility: &mut Query<&mut Visibility>,
-    parent_visible: bool,
-    depth: usize,
-) {
-    let Ok((name, children, mesh, point, spot, dir, cam)) = nodes.get(entity) else {
-        return;
-    };
-    let label = name
-        .map(|n| n.as_str().to_owned())
-        .unwrap_or_else(|| format!("<{entity}>"));
-    let kind = if mesh {
-        Some("mesh")
-    } else if point || spot || dir {
-        Some("light")
-    } else if cam {
-        Some("camera")
-    } else {
-        None
-    };
-
-    let mut visible = visibility
-        .get(entity)
-        .map(|v| *v != Visibility::Hidden)
-        .unwrap_or(true);
-    let effective = parent_visible && visible;
-
-    let mut header = |ui: &mut Ui| {
-        let text = if effective {
-            RichText::new(&label)
-        } else {
-            RichText::new(&label).weak()
-        };
-        if ui.checkbox(&mut visible, text).changed()
-            && let Ok(mut v) = visibility.get_mut(entity)
-        {
-            *v = if visible {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            };
-        }
-        if let Some(kind) = kind {
-            ui.weak(kind);
-        }
-    };
-
-    let kids: Vec<Entity> = children.map(|c| c.iter().collect()).unwrap_or_default();
-    if kids.is_empty() {
-        ui.horizontal(|ui| {
-            // Line leaves up with collapsible siblings (which have an arrow).
-            ui.add_space(ui.spacing().indent);
-            header(ui);
-        });
-    } else {
-        let id = ui.make_persistent_id(entity);
-        CollapsingState::load_with_default_open(ui.ctx(), id, depth < 2)
-            .show_header(ui, header)
-            .body(|ui| {
-                for child in kids {
-                    node_ui(ui, child, nodes, visibility, effective, depth + 1);
-                }
-            });
-    }
-}
-
-fn set_all(
-    root: Entity,
-    nodes: &Query<NodeData>,
-    visibility: &mut Query<&mut Visibility>,
-    value: Visibility,
-) {
-    let Ok((_, Some(children), ..)) = nodes.get(root) else {
-        return;
-    };
-    for child in children.iter() {
-        if let Ok(mut v) = visibility.get_mut(child) {
-            *v = value;
-        }
-        if value == Visibility::Inherited {
-            set_all(child, nodes, visibility, value);
-        }
-    }
-}
-
-pub struct AnimUi<'a, 'w, 's, 'p> {
-    anim: &'a mut ModelAnim,
-    library: &'a AnimLibrary,
-    browser: &'a Browser,
-    players: &'a mut Query<'w, 's, &'p mut AnimationPlayer>,
-    clips: &'a Assets<AnimationClip>,
-}
-
-fn file_name(path: &std::path::Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
-fn animation_section(ui: &mut Ui, viewer: &mut Viewer, gltf: &Gltf, a: &mut AnimUi) {
-    let own: Vec<(usize, String, f32)> = gltf
-        .animations
-        .iter()
-        .enumerate()
-        .map(|(i, clip)| {
-            let name = gltf
-                .named_animations
-                .iter()
-                .find(|(_, h)| *h == clip)
-                .map(|(n, _)| n.to_string())
-                .unwrap_or_else(|| format!("Animation {i}"));
-            let duration = a.clips.get(clip).map(|c| c.duration()).unwrap_or(0.0);
-            (i, name, duration)
-        })
-        .collect();
-
-    // Compatible animations from other files in the folder.
-    let current = viewer.current_file.clone();
-    let mut external = Vec::new();
-    if a.anim.rigged {
-        for entry in a.browser.entries.iter().filter(|e| !e.is_dir) {
-            if Some(&entry.path) == current.as_ref() {
-                continue;
-            }
-            let Some(scan) = a.library.get(&entry.path) else {
-                continue;
-            };
-            let anims: Vec<_> = scan
-                .animations
-                .iter()
-                .filter(|an| a.anim.is_compatible(&an.targets))
-                .map(|an| (an.index, an.name.clone(), an.duration))
-                .collect();
-            if !anims.is_empty() {
-                external.push((entry.path.clone(), !scan.has_meshes, anims));
-            }
-        }
-    }
-
-    if own.is_empty() && !a.anim.rigged {
-        ui.weak("No animations");
-        return;
-    }
-
-    egui::CollapsingHeader::new(RichText::new("Animations").strong())
-        .default_open(true)
-        .show(ui, |ui| {
-            if let Some(err) = &a.anim.error {
-                ui.colored_label(egui::Color32::LIGHT_RED, err);
-            }
-            playback_controls(ui, viewer, a);
-
-            egui::ScrollArea::vertical()
-                .id_salt("anim_list")
-                .max_height(280.0)
-                .show(ui, |ui| {
-                    let playing = a.anim.playing.as_ref().map(|p| (p.file.clone(), p.index));
-                    let mut request = None;
-                    let mut row = |ui: &mut Ui, path: &std::path::PathBuf, i: usize, name: &str, dur: f32| {
-                        let active = playing.as_ref() == Some(&(path.clone(), i));
-                        ui.horizontal(|ui| {
-                            if ui.selectable_label(active, name).clicked() {
-                                request = Some((path.clone(), i));
-                            }
-                            if dur > 0.0 {
-                                ui.weak(format!("{dur:.1}s"));
-                            }
-                        });
-                    };
-
-                    if let Some(path) = &current
-                        && !own.is_empty()
-                    {
-                        ui.weak("In this file");
-                        for (i, name, dur) in &own {
-                            row(ui, path, *i, name, *dur);
-                        }
-                    }
-
-                    if a.anim.rigged {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.weak("From this folder");
-                            if a.library.scanning() > 0 {
-                                ui.spinner();
-                            }
-                        });
-                        if external.is_empty() && a.library.scanning() == 0 {
-                            ui.weak("  none compatible");
-                        }
-                        for (path, anim_only, anims) in &external {
-                            let id = ui.make_persistent_id(("anim_file", path));
-                            CollapsingState::load_with_default_open(ui.ctx(), id, true)
-                                .show_header(ui, |ui| {
-                                    ui.label(format!("🗋 {}", file_name(path)));
-                                    if *anim_only {
-                                        ui.weak("anim only");
-                                    }
-                                })
-                                .body(|ui| {
-                                    for (i, name, dur) in anims {
-                                        row(ui, path, *i, name, *dur);
-                                    }
-                                });
-                        }
-                    }
-                    if let Some(req) = request {
-                        a.anim.request = Some(req);
-                    }
-                });
-        });
-}
-
-fn playback_controls(ui: &mut Ui, viewer: &mut Viewer, a: &mut AnimUi) {
-    let Some(playing) = &a.anim.playing else {
-        if a.anim.request.is_some() {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.weak("Loading animation…");
-            });
-        }
-        return;
-    };
-    let node = playing.node;
-    let duration = a.clips.get(&playing.clip).map(|c| c.duration()).unwrap_or(0.0);
-    let external = viewer.current_file.as_ref() != Some(&playing.file);
-
-    ui.horizontal(|ui| {
-        ui.strong(&playing.name);
-        if external {
-            ui.weak(format!("from {}", file_name(&playing.file)));
-        }
-    });
-
-    let state = a.anim.players.first().and_then(|&e| {
-        a.players
-            .get(e)
-            .ok()
-            .and_then(|p| p.animation(node).map(|an| (an.is_paused(), an.is_finished(), an.seek_time())))
-    });
-    let (paused, finished, time) = state.unwrap_or((true, true, 0.0));
-
-    let mut action: Option<AnimAction> = None;
-    ui.horizontal(|ui| {
-        let icon = if paused || finished { "▶" } else { "⏸" };
-        if ui.button(icon).clicked() {
-            action = Some(if finished {
-                AnimAction::Replay
-            } else if paused {
-                AnimAction::Resume
-            } else {
-                AnimAction::Pause
-            });
-        }
-        if ui
-            .button("⏹")
-            .on_hover_text("Stop and restore the rest pose")
-            .clicked()
-        {
-            a.anim.playing = None;
-            viewer.respawn();
-        }
-        if ui.checkbox(&mut a.anim.looping, "Loop").changed() {
-            let repeat = if a.anim.looping {
-                RepeatAnimation::Forever
-            } else {
-                RepeatAnimation::Never
-            };
-            action = Some(AnimAction::Repeat(repeat));
-        }
-    });
-
-    let mut t = time.min(duration.max(0.0));
-    ui.horizontal(|ui| {
-        if ui
-            .add(egui::Slider::new(&mut t, 0.0..=duration.max(0.001)).show_value(false))
-            .changed()
-        {
-            action = Some(AnimAction::Seek(t));
-        }
-        ui.weak(format!("{t:.2} / {duration:.2}s"));
-    });
-    ui.horizontal(|ui| {
-        if ui
-            .add(egui::Slider::new(&mut a.anim.speed, 0.0..=3.0).text("speed"))
-            .changed()
-        {
-            action = Some(AnimAction::Speed(a.anim.speed));
-        }
-    });
-
-    if let Some(action) = action {
-        for &e in &a.anim.players {
-            if let Ok(mut player) = a.players.get_mut(e)
-                && let Some(an) = player.animation_mut(node)
-            {
-                action.apply(an);
-            }
-        }
-    }
-    ui.add_space(4.0);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Divider {
+    Folders,
+    Models,
+    ClipsHeight,
+    ClipsWidth,
+    RigWidth,
 }
 
 #[derive(Clone, Copy)]
-enum AnimAction {
-    Replay,
-    Resume,
-    Pause,
-    Repeat(RepeatAnimation),
-    Seek(f32),
-    Speed(f32),
+enum Drag {
+    Camera(MouseButton, Point<Pixels>),
+    Scrub,
+    /// Where the pointer and the size were at the start.
+    Divider(Divider, Point<Pixels>, f32),
 }
 
-impl AnimAction {
-    fn apply(self, an: &mut ActiveAnimation) {
-        match self {
-            Self::Replay => {
-                an.replay();
-                an.resume();
+/// Sizes of the panes after fitting them into the window.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Panes {
+    folders: f32,
+    models: f32,
+    right: f32,
+    clips_height: f32,
+    clips_width: f32,
+    rig: f32,
+    height: f32,
+}
+
+struct Kept {
+    image: Option<Arc<RenderImage>>,
+    used: u64,
+}
+
+/// What the folder dialog was opened for.
+#[derive(Clone, Copy, PartialEq)]
+enum Purpose {
+    Open,
+    Animations,
+}
+
+/// By the clip's file and the model's.
+type Pairings = HashMap<(PathBuf, PathBuf), Arc<Pairing>>;
+
+pub struct Workspace {
+    focus: FocusHandle,
+    settings: Settings,
+    saved: Settings,
+
+    viewport: Rc<RefCell<Viewport>>,
+    shared: Arc<Shared>,
+    snapshot: Arc<Snapshot>,
+
+    library: Library,
+    searching: usize,
+    /// The folder on show.
+    folder: PathBuf,
+    open_folders: HashSet<PathBuf>,
+    find_model: Entity<InputState>,
+    card_size: Entity<SliderState>,
+    /// The models listed, in order.
+    models: Rc<Vec<Arc<ModelFile>>>,
+
+    /// The model last asked for, which Bevy may still be loading.
+    model: Option<PathBuf>,
+    clip: Option<ClipId>,
+    /// Stopped by hand, showing the rest pose.
+    resting: bool,
+    paused: bool,
+    find_clip: Entity<InputState>,
+    clips: Rc<ClipLists>,
+    /// How the rigs of a clip's file and a model compare, as far as was asked.
+    pairings: RefCell<Pairings>,
+    /// The clip files to play on a model though their rigs differ.
+    forced: HashSet<(PathBuf, PathBuf)>,
+    by_hand: Vec<HandPair>,
+
+    /// The models next to the open one.
+    guests: Vec<PathBuf>,
+    relations: RefCell<HashMap<(PathBuf, PathBuf), (Relation, String)>>,
+    table: Rc<bones::Table>,
+    /// Rows of the table opened or closed by hand.
+    toggled_bones: HashMap<usize, bool>,
+    hovered_bone: Option<usize>,
+    pinned_bone: Option<usize>,
+    /// What Bevy was last told to mark.
+    marks: Vec<Marks>,
+    only_odd: bool,
+    hide_body: bool,
+    /// Where the viewport is, and where the button went down in it.
+    stage_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pressed: Option<Point<Pixels>>,
+    waves: HashMap<PathBuf, Option<Rc<HashMap<usize, Wave>>>>,
+
+    pictures: HashMap<PictureId, Kept>,
+    /// Pictures that the rows on screen need, gathered while drawing them.
+    wanted: Vec<PictureJob>,
+    asked: Vec<PictureId>,
+    turning: Option<(PictureId, Option<Arc<RenderImage>>)>,
+    frame: u64,
+
+    tab: Tab,
+    /// Nodes opened or closed by hand; the others follow their depth.
+    toggled: HashMap<NodeId, bool>,
+    menu: Option<Menu>,
+    just_closed: Option<(Menu, Instant)>,
+    large: bool,
+    drag: Option<Drag>,
+    body: Rc<Cell<Bounds<Pixels>>>,
+    scrubber: Rc<Cell<Bounds<Pixels>>>,
+    panes: Panes,
+    message: Option<String>,
+
+    folders_scroll: VirtualListScrollHandle,
+    models_scroll: VirtualListScrollHandle,
+    clips_scroll: VirtualListScrollHandle,
+    nodes_scroll: VirtualListScrollHandle,
+    bones_scroll: VirtualListScrollHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Workspace {
+    pub fn new(path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut settings = Settings::load();
+        let shared = Arc::<Shared>::default();
+        let (changed, changes) = async_channel::bounded(1);
+        let viewport = Rc::new(RefCell::new(Viewport::new(shared.clone(), changed)));
+        cx.spawn_in(window, async move |this, cx| {
+            while changes.recv().await.is_ok() {
+                if this
+                    .update_in(cx, |this, window, cx| this.engine_changed(window, cx))
+                    .is_err()
+                {
+                    return;
+                }
             }
-            Self::Resume => {
-                an.resume();
+            let _ = this.update(cx, |this, cx| {
+                this.viewport
+                    .borrow_mut()
+                    .error
+                    .get_or_insert("The 3D view stopped working. See the terminal for why.".into());
+                cx.notify();
+            });
+        })
+        .detach();
+
+        let field = |hint: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(hint))
+        };
+        let find_model = field("Find a model", window, cx);
+        let find_clip = field("Find an animation", window, cx);
+        let card_size = cx.new(|_| {
+            SliderState::new()
+                .min(92.)
+                .max(260.)
+                .step(4.)
+                .default_value(settings.card)
+        });
+        let subscriptions = vec![
+            cx.subscribe(&find_model, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.list_models(cx);
+                }
+            }),
+            cx.subscribe(&find_clip, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.list_clips(cx);
+                }
+            }),
+            cx.subscribe(&card_size, |this, _, event, cx| match event {
+                SliderEvent::Change(value) => {
+                    this.settings.card = value.end();
+                    cx.notify();
+                }
+                SliderEvent::Release(_) => this.save(),
+            }),
+            // Bevy has to stop before gpui closes the GPU they share.
+            cx.on_release(|this, _| this.viewport.borrow_mut().stop()),
+            cx.on_app_quit(|this, _| {
+                this.viewport.borrow_mut().stop();
+                async {}
+            }),
+        ];
+
+        // Folders may have gone since the last run.
+        settings.roots.retain(|dir| dir.is_dir());
+        let (folder, model) = match path {
+            Some(path) => {
+                let (folder, model) = library::resolve_start(path);
+                (Some(folder), model)
             }
-            Self::Pause => {
-                an.pause();
+            None => (
+                settings.folder.clone().filter(|dir| dir.is_dir()),
+                settings.model.clone().filter(|file| file.is_file()),
+            ),
+        };
+        let folder = folder
+            .or_else(|| settings.roots.first().cloned())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("/"));
+
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let mut this = Self {
+            focus,
+            saved: settings.clone(),
+            settings,
+            viewport,
+            shared,
+            snapshot: Default::default(),
+            library: Library::default(),
+            searching: 0,
+            folder: folder.clone(),
+            open_folders: HashSet::new(),
+            find_model,
+            card_size,
+            models: Default::default(),
+            model: None,
+            clip: None,
+            resting: false,
+            paused: false,
+            find_clip,
+            clips: Default::default(),
+            pairings: Default::default(),
+            forced: HashSet::new(),
+            by_hand: Vec::new(),
+            guests: Vec::new(),
+            relations: Default::default(),
+            table: Default::default(),
+            toggled_bones: HashMap::new(),
+            hovered_bone: None,
+            pinned_bone: None,
+            marks: Vec::new(),
+            only_odd: false,
+            hide_body: false,
+            stage_bounds: Default::default(),
+            pressed: None,
+            waves: HashMap::new(),
+            pictures: HashMap::new(),
+            wanted: Vec::new(),
+            asked: Vec::new(),
+            turning: None,
+            frame: 0,
+            tab: Tab::Clips,
+            toggled: HashMap::new(),
+            menu: None,
+            just_closed: None,
+            large: false,
+            drag: None,
+            body: Default::default(),
+            scrubber: Default::default(),
+            panes: Panes::default(),
+            message: None,
+            folders_scroll: VirtualListScrollHandle::new(),
+            models_scroll: VirtualListScrollHandle::new(),
+            clips_scroll: VirtualListScrollHandle::new(),
+            nodes_scroll: VirtualListScrollHandle::new(),
+            bones_scroll: VirtualListScrollHandle::new(),
+            _subscriptions: subscriptions,
+        };
+        this.recolor(cx);
+        this.send_drawing();
+        this.send(Command::Speed(this.settings.speed));
+        this.send(Command::Looping(this.settings.looping));
+        for root in this.settings.roots.clone() {
+            this.search(root, None, cx);
+        }
+        this.open_folder(folder, None, cx);
+        if let Some(model) = model {
+            this.open_model(model, window, cx);
+        }
+        this
+    }
+
+    fn send(&self, command: Command) {
+        self.viewport.borrow_mut().send(command);
+    }
+
+    fn save(&mut self) {
+        if self.saved != self.settings {
+            self.settings.save();
+            self.saved = self.settings.clone();
+        }
+    }
+
+    /// Something in the settings changed that shows.
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        self.save();
+        cx.notify();
+    }
+
+    fn recolor(&mut self, cx: &mut Context<Self>) {
+        let s = &self.settings;
+        let p = Palette::new(&s.theme, s.light, s.backdrop);
+        p.apply(s.light, cx);
+        let plain = |c: gpui_kit::Rgba| [c.r, c.g, c.b];
+        self.viewport.borrow_mut().backdrop = p.stage.map(plain);
+        self.send(Command::Inks {
+            grid: plain(p.grid),
+            accent: plain(p.accent_rgb),
+            odd: plain(p.odd_rgb),
+        });
+        self.changed(cx);
+    }
+
+    fn send_drawing(&self) {
+        let mut drawing = self.settings.drawing;
+        drawing.bones |= self.settings.show_rig;
+        drawing.body = !self.hide_body || !self.settings.show_rig;
+        self.send(Command::Drawing(drawing));
+    }
+
+    fn draw_as(
+        &mut self,
+        change: impl FnOnce(&mut crate::bridge::Drawing),
+        cx: &mut Context<Self>,
+    ) {
+        change(&mut self.settings.drawing);
+        self.send_drawing();
+        self.changed(cx);
+    }
+
+    fn engine_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pointed = self.snapshot.pointed;
+        self.snapshot = self.shared.snapshot();
+        if self.snapshot.pointed != pointed {
+            self.follow_pointer();
+        }
+        for picture in self.shared.take_pictures() {
+            self.keep_picture(picture, window, cx);
+        }
+        cx.notify();
+    }
+
+    // --------------------------------------------------------- pictures
+
+    fn keep_picture(&mut self, picture: Picture, window: &mut Window, cx: &mut Context<Self>) {
+        let image = picture.pixels.and_then(|pixels| {
+            let buffer = image::ImageBuffer::from_raw(PICTURE_SIZE, PICTURE_SIZE, pixels)?;
+            Some(Arc::new(RenderImage::new(vec![image::Frame::new(buffer)])))
+        });
+        let old = if picture.turning {
+            match &mut self.turning {
+                Some((id, shown)) if *id == picture.id => std::mem::replace(shown, image),
+                _ => None,
             }
-            Self::Repeat(r) => {
-                an.set_repeat(r);
-            }
-            Self::Seek(t) => {
-                an.seek_to(t);
-            }
-            Self::Speed(v) => {
-                an.set_speed(v);
+        } else {
+            let kept = Kept {
+                image,
+                used: self.frame,
+            };
+            self.pictures
+                .insert(picture.id, kept)
+                .and_then(|old| old.image)
+        };
+        if let Some(old) = old {
+            cx.drop_image(old, Some(window));
+        }
+        while self.pictures.len() > PICTURES {
+            let Some(oldest) = self
+                .pictures
+                .iter()
+                .min_by_key(|(_, kept)| kept.used)
+                .filter(|(_, kept)| kept.used + 2 < self.frame)
+                .map(|(id, _)| id.clone())
+            else {
+                break;
+            };
+            if let Some(image) = self.pictures.remove(&oldest).and_then(|kept| kept.image) {
+                cx.drop_image(image, Some(window));
             }
         }
     }
+
+    /// The picture, if it has been taken; otherwise it is put on the list.
+    fn picture(&mut self, job: PictureJob) -> Option<Arc<RenderImage>> {
+        if let Some((id, Some(image))) = &self.turning
+            && *id == job.id
+        {
+            return Some(image.clone());
+        }
+        match self.pictures.get_mut(&job.id) {
+            Some(kept) => {
+                kept.used = self.frame;
+                kept.image.clone()
+            }
+            None => {
+                if !self.wanted.iter().any(|other| other.id == job.id) {
+                    self.wanted.push(job);
+                }
+                None
+            }
+        }
+    }
+
+    /// Once everything has been drawn, asks for the pictures that were missing.
+    fn ask_for_pictures(&mut self) {
+        let wanted: Vec<_> = self.wanted.iter().map(|job| job.id.clone()).collect();
+        if wanted != self.asked {
+            self.asked = wanted;
+            let wanted = std::mem::take(&mut self.wanted);
+            self.send(Command::Pictures(wanted));
+        }
+    }
+
+    fn turn(
+        &mut self,
+        turn: Option<(PictureJob, f32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same = match (&self.turning, &turn) {
+            (Some((id, _)), Some((job, _))) => *id == job.id,
+            _ => false,
+        };
+        if !same {
+            if let Some((_, Some(image))) = self.turning.take() {
+                cx.drop_image(image, Some(window));
+            }
+            self.turning = turn.as_ref().map(|(job, _)| (job.id.clone(), None));
+        }
+        self.send(Command::Turn(turn));
+        cx.notify();
+    }
+
+    // ---------------------------------------------------------- folders
+
+    /// Looks for files in the background. `then` says what to do with what it finds.
+    fn search(&mut self, root: PathBuf, then: Option<Purpose>, cx: &mut Context<Self>) {
+        self.searching += 1;
+        let known = self.library.known(&root);
+        let dir = root.clone();
+        let found = cx.background_spawn(async move { library::search(&dir, &known) });
+        cx.spawn(async move |this, cx| {
+            let found = found.await;
+            let _ = this.update(cx, |this, cx| {
+                this.searching -= 1;
+                let changed: HashSet<_> = this.library.replace(&root, found).into_iter().collect();
+                this.pairings
+                    .borrow_mut()
+                    .retain(|(clip, model), _| !changed.contains(clip) && !changed.contains(model));
+                this.relations
+                    .borrow_mut()
+                    .retain(|(main, guest), _| !changed.contains(main) && !changed.contains(guest));
+                this.by_hand
+                    .retain(|pair| !changed.contains(&pair.main) && !changed.contains(&pair.guest));
+                if !changed.is_empty() {
+                    this.pictures.retain(|id, _| {
+                        !changed.contains(&id.model)
+                            && id.clip.as_ref().is_none_or(|c| !changed.contains(&c.file))
+                    });
+                    this.asked.clear();
+                    this.waves.retain(|file, _| !changed.contains(file));
+                }
+                this.library_changed(&root, then, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn library_changed(&mut self, root: &Path, then: Option<Purpose>, cx: &mut Context<Self>) {
+        let clips = self
+            .library
+            .under(root, true)
+            .any(|file| !file.clips.is_empty());
+        let models = self.library.under(root, true).any(|file| file.is_model());
+        if then.is_some() {
+            self.message = match then {
+                Some(Purpose::Animations) if !clips => {
+                    Some(format!("There are no animations in {}.", file_name(root)))
+                }
+                _ if !clips && !models => Some(format!(
+                    "There are no .glb or .gltf models in {}.",
+                    file_name(root)
+                )),
+                _ => None,
+            };
+            // A folder of nothing but animations can only be meant for one thing.
+            if clips && (then == Some(Purpose::Animations) || !models) {
+                self.use_source(root.to_path_buf(), true, cx);
+            }
+        }
+        self.list_models(cx);
+        self.list_clips(cx);
+        self.start_a_clip(true);
+    }
+
+    /// Opens a folder, adding it to the tree if it isn't in there yet.
+    fn open_folder(&mut self, dir: PathBuf, then: Option<Purpose>, cx: &mut Context<Self>) {
+        if self.settings.roots.iter().any(|root| dir.starts_with(root)) {
+            if then == Some(Purpose::Animations) {
+                self.use_source(dir, true, cx);
+            } else {
+                self.go(dir, cx);
+            }
+            return;
+        }
+        self.settings.roots.retain(|root| !root.starts_with(&dir));
+        self.settings.roots.push(dir.clone());
+        self.open_folders.insert(dir.clone());
+        if then != Some(Purpose::Animations) {
+            self.go(dir.clone(), cx);
+        }
+        self.search(dir, then, cx);
+        self.save();
+    }
+
+    fn close_root(&mut self, root: &Path, cx: &mut Context<Self>) {
+        self.settings.roots.retain(|dir| dir != root);
+        self.library.remove(root);
+        self.settings.sources.retain(|s| !s.dir.starts_with(root));
+        if self.folder.starts_with(root)
+            && let Some(first) = self.settings.roots.first().cloned()
+        {
+            self.go(first, cx);
+        }
+        self.list_models(cx);
+        self.list_clips(cx);
+        self.changed(cx);
+    }
+
+    /// Shows the models in a folder.
+    fn go(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.menu = None;
+        for parent in dir.ancestors().skip(1) {
+            if self
+                .settings
+                .roots
+                .iter()
+                .any(|root| parent.starts_with(root))
+            {
+                self.open_folders.insert(parent.to_path_buf());
+            }
+        }
+        let recent = &mut self.settings.recent;
+        recent.retain(|other| *other != dir);
+        recent.insert(0, dir.clone());
+        recent.truncate(RECENT);
+        self.settings.folder = Some(dir.clone());
+        self.folder = dir;
+        self.models_scroll
+            .base_handle()
+            .set_offset(Point::default());
+        self.list_models(cx);
+        self.changed(cx);
+    }
+
+    /// Goes to a folder from the lists, which may lie outside the opened ones.
+    fn visit(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.open_folder(dir, None, cx);
+    }
+
+    fn root_of(&self, dir: &Path) -> Option<&PathBuf> {
+        self.settings
+            .roots
+            .iter()
+            .find(|root| dir.starts_with(root))
+    }
+
+    fn go_up(&mut self, cx: &mut Context<Self>) {
+        if let Some(parent) = self.folder.parent().map(Path::to_path_buf)
+            && self.root_of(&parent).is_some()
+        {
+            self.go(parent, cx);
+        }
+    }
+
+    fn toggle_pin(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        let pinned = &mut self.settings.pinned;
+        match pinned.iter().position(|other| *other == dir) {
+            Some(i) => drop(pinned.remove(i)),
+            None => pinned.push(dir),
+        }
+        self.changed(cx);
+    }
+
+    fn rescan(&mut self, cx: &mut Context<Self>) {
+        for root in self.settings.roots.clone() {
+            self.search(root, None, cx);
+        }
+    }
+
+    fn ask_for_folder(&mut self, purpose: Purpose, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        let answer = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                match answer {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(dir) = paths.into_iter().next() {
+                            this.open_folder(dir, Some(purpose), cx);
+                        }
+                    }
+                    Ok(Err(error)) => {
+                        this.message = Some(format!("Couldn't show the folder dialog: {error:#}"));
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn dropped(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = paths.paths().first().cloned() else {
+            return;
+        };
+        if path.is_dir() {
+            self.open_folder(path, Some(Purpose::Open), cx);
+        } else if is_model_file(&path) {
+            if let Some(parent) = path.parent() {
+                self.open_folder(parent.to_path_buf(), Some(Purpose::Open), cx);
+            }
+            self.open_model(path, window, cx);
+        } else {
+            self.message = Some(format!("{} isn't a .glb or .gltf file.", file_name(&path)));
+            cx.notify();
+        }
+    }
+
+    // ------------------------------------------------- models and clips
+
+    fn open_model(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        window.set_window_title(&format!("qglb: {}", file_name(&path)));
+        self.message = None;
+        self.toggled.clear();
+        self.send(Command::Open(path.clone()));
+        self.settings.model = Some(path.clone());
+        let old = self.model.replace(path.clone());
+        if let Some(at) = self.guests.iter().position(|guest| *guest == path) {
+            // They change places.
+            match old {
+                Some(old) => self.guests[at] = old,
+                None => drop(self.guests.remove(at)),
+            }
+            self.send(Command::Compare(self.guests.clone()));
+        }
+        self.list_clips(cx);
+        // The clip carries over to the next model, if it fits.
+        let before = self.clip.take();
+        self.clip = before.clone();
+        if !self.resting {
+            self.clip = None;
+            match self.pick_clip(before.as_ref()) {
+                Some(clip) => {
+                    self.show_clip(&clip);
+                    self.play(clip, self.paused);
+                }
+                // Kept for a later model that it fits.
+                None => self.clip = before,
+            }
+        }
+        self.send_follow();
+        self.changed(cx);
+    }
+
+    /// The same clip, or one like it, that fits the open model.
+    fn pick_clip(&self, before: Option<&ClipId>) -> Option<ClipId> {
+        let fitting = || self.clips.all().filter(|clip| clip.fit.is_some());
+        let label = before.and_then(|id| {
+            let clips = &self.library.get(&id.file)?.clips;
+            Some(clips.iter().find(|c| c.index == id.index)?.label.clone())
+        });
+        fitting()
+            .find(|clip| Some(&clip.id) == before)
+            .or_else(|| fitting().find(|clip| Some(&clip.label) == label.as_ref()))
+            .or_else(|| fitting().find(|clip| clip.label.to_lowercase().contains("walk")))
+            .or_else(|| fitting().next())
+            .map(|clip| clip.id.clone())
+    }
+
+    /// Plays something if nothing is playing, for when more clips have been found.
+    fn start_a_clip(&mut self, frame: bool) {
+        let active = self.clip.as_ref().is_some_and(|id| self.plays(id));
+        if self.model.is_none() || self.resting || active {
+            return;
+        }
+        if let Some(clip) = self.pick_clip(self.clip.as_ref()) {
+            self.show_clip(&clip);
+            self.play(clip, self.paused);
+            if frame {
+                self.send(Command::Frame);
+            }
+        }
+    }
+
+    /// Which bones of a model follow which of a clip's rig.
+    fn pairing(&self, clip: &Arc<ModelFile>, model: &Arc<ModelFile>) -> Arc<Pairing> {
+        let key = (clip.path.clone(), model.path.clone());
+        if let Some(known) = self.pairings.borrow().get(&key) {
+            return known.clone();
+        }
+        let mut pairing = rig::pair(&clip.rig, &model.rig);
+        for by_hand in &self.by_hand {
+            if by_hand.guest == model.path {
+                // Whatever the open model's bone follows, its partner is to follow too.
+                let source = if by_hand.main == clip.path {
+                    Some(by_hand.bone)
+                } else {
+                    self.library.get(&by_hand.main).and_then(|main| {
+                        let to = rig::pair(&clip.rig, &main.rig);
+                        let pair = to.pairs.iter().find(|pair| pair.0 == by_hand.bone);
+                        pair.map(|pair| pair.1)
+                    })
+                };
+                if let Some(source) = source {
+                    pairing.set_follower(source, by_hand.follower);
+                }
+            } else if by_hand.main == model.path && by_hand.guest == clip.path {
+                pairing.set(by_hand.bone, by_hand.follower);
+            }
+        }
+        let pairing = Arc::new(pairing);
+        self.pairings.borrow_mut().insert(key, pairing.clone());
+        pairing
+    }
+
+    fn is_by_hand(&self, clip: &ModelFile, model: &ModelFile) -> bool {
+        self.by_hand.iter().any(|pair| {
+            pair.guest == model.path || (pair.main == model.path && pair.guest == clip.path)
+        })
+    }
+
+    fn play_anyway(&mut self, clip: ClipId, cx: &mut Context<Self>) {
+        let Some(model) = self.model.clone() else {
+            return;
+        };
+        self.forced.insert((clip.file.clone(), model));
+        self.list_clips(cx);
+        self.play(clip, false);
+    }
+
+    /// How a clip gets to drive a model, or why it doesn't.
+    fn fit_clip(
+        &self,
+        file: &Arc<ModelFile>,
+        clip: &Clip,
+        model: &Arc<ModelFile>,
+    ) -> Result<Fit, String> {
+        if file.path == model.path {
+            return Ok(Fit::Same);
+        }
+        let by_hand = self.is_by_hand(file, model);
+        if !by_hand && let Some(fit) = model.fit(clip) {
+            return Ok(fit);
+        }
+        let pairing = self.pairing(file, model);
+        if let Some(problem) = &pairing.problem {
+            return Err(problem.clone());
+        }
+        // Next to each other, all of them play whatever they can.
+        let forced = || {
+            let key = (file.path.clone(), model.path.clone());
+            self.forced.contains(&key)
+        };
+        if pairing.sure || by_hand || self.comparing() || forced() {
+            return Ok(Fit::Adapted(Adaptation {
+                clip: file.clone(),
+                model: model.clone(),
+                pairing,
+            }));
+        }
+        let (both, all) = pairing.count;
+        Err(format!("{both} of {all} main bones match"))
+    }
+
+    fn fit_on(&self, id: &ClipId, model: &Arc<ModelFile>) -> Result<Fit, String> {
+        let gone = || "the file is gone".to_string();
+        let file = self.library.get(&id.file).ok_or_else(gone)?;
+        let clip = file.clips.iter().find(|clip| clip.index == id.index);
+        self.fit_clip(file, clip.ok_or_else(gone)?, model)
+    }
+
+    /// How the clip fits the open model.
+    fn fit(&self, id: &ClipId) -> Option<Fit> {
+        let model = self.library.get(self.model.as_ref()?)?;
+        self.fit_on(id, model).ok()
+    }
+
+    fn play(&mut self, clip: ClipId, paused: bool) {
+        if !self.plays(&clip) {
+            return;
+        }
+        let fit = self.fit(&clip);
+        self.resting = false;
+        self.paused = paused;
+        self.clip = Some(clip.clone());
+        self.send(Command::Play { clip, fit, paused });
+        self.send_follow();
+    }
+
+    fn toggle_playing(&mut self, cx: &mut Context<Self>) {
+        match &self.snapshot.playback {
+            Some(playback) => {
+                self.paused = playback.running;
+                self.send(Command::TogglePlaying);
+            }
+            None => {
+                self.resting = false;
+                self.paused = false;
+                if let Some(clip) = self.pick_clip(self.clip.as_ref()) {
+                    self.play(clip, false);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn rest(&mut self, cx: &mut Context<Self>) {
+        self.resting = true;
+        self.send(Command::Stop);
+        self.send_follow();
+        cx.notify();
+    }
+
+    fn step_model(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self
+            .models
+            .iter()
+            .position(|file| Some(&file.path) == self.model.as_ref());
+        let Some(next) = stepped(current, step, self.models.len()) else {
+            return;
+        };
+        if current != Some(next) {
+            self.open_model(self.models[next].path.clone(), window, cx);
+            self.show_model(next);
+        }
+    }
+
+    fn step_clip(&mut self, step: isize, cx: &mut Context<Self>) {
+        let ids: Vec<_> = self
+            .clips
+            .all()
+            .filter(|clip| clip.fit.is_some())
+            .map(|clip| clip.id.clone())
+            .collect();
+        let current = ids.iter().position(|id| Some(id) == self.clip.as_ref());
+        if let Some(next) = stepped(current, step, ids.len()) {
+            self.play(ids[next].clone(), self.paused);
+            self.show_clip(&ids[next]);
+            cx.notify();
+        }
+    }
+
+    fn use_source(&mut self, dir: PathBuf, on: bool, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.settings.sources.retain(|source| source.dir != dir);
+        if on {
+            self.settings.sources.push(Source { dir, deep: true });
+            self.settings.show_clips = true;
+            self.tab = Tab::Clips;
+        }
+        self.list_clips(cx);
+        self.start_a_clip(true);
+        self.changed(cx);
+    }
+
+    /// The wave of a clip, once it has been worked out.
+    fn wave(&mut self, id: &ClipId, cx: &mut Context<Self>) -> Option<Wave> {
+        if let Some(waves) = self.waves.get(&id.file) {
+            return waves.as_ref()?.get(&id.index).cloned();
+        }
+        self.waves.insert(id.file.clone(), None);
+        let file = id.file.clone();
+        let found = cx.background_spawn(async move { library::waves(&file) });
+        let file = id.file.clone();
+        cx.spawn(async move |this, cx| {
+            let found = found.await;
+            let _ = this.update(cx, |this, cx| {
+                this.waves.insert(file, Some(Rc::new(found)));
+                cx.notify();
+            });
+        })
+        .detach();
+        None
+    }
+
+    /// The fastest movement in any clip on the list, which sets the scale for all.
+    fn top_speed(&self) -> f32 {
+        self.clips
+            .all()
+            .filter_map(|clip| {
+                let waves = self.waves.get(&clip.id.file)?.as_ref()?;
+                Some(waves.get(&clip.id.index)?.top)
+            })
+            .fold(0., f32::max)
+    }
+
+    // --------------------------------------------------------- dragging
+
+    fn mouse_moved(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        // A quick click can be over before anything listens for its end.
+        if event.pressed_button.is_none() && self.drag.take().is_some() {
+            self.pressed = None;
+            self.changed(cx);
+            return;
+        }
+        match &mut self.drag {
+            Some(Drag::Camera(button, last)) => {
+                let moved = event.position - *last;
+                *last = event.position;
+                let delta = Vec2::new(moved.x.into(), moved.y.into());
+                let command = if *button == MouseButton::Left {
+                    Command::Orbit(delta)
+                } else {
+                    Command::Pan(delta)
+                };
+                self.send(command);
+            }
+            Some(Drag::Scrub) => self.scrub(event.position),
+            Some(Drag::Divider(divider, start, size)) => {
+                let moved = event.position - *start;
+                let (x, y) = (f32::from(moved.x), f32::from(moved.y));
+                let (divider, size) = (*divider, *size);
+                let size = match divider {
+                    Divider::Folders | Divider::Models => size + x,
+                    Divider::ClipsHeight => size - y,
+                    Divider::ClipsWidth | Divider::RigWidth => size - x,
+                };
+                *self.size_of(divider) = Some(size);
+                self.panes = self.fit_panes();
+                // Remember what fitted, so dragging back responds at once next time.
+                let fitted = self.pane_size(divider);
+                *self.size_of(divider) = Some(fitted);
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
+    fn mouse_released(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
+        let ended = match self.drag {
+            Some(Drag::Camera(button, _)) => button == event.button,
+            Some(_) => event.button == MouseButton::Left,
+            None => false,
+        };
+        if ended {
+            self.drag = None;
+            let clicked = self.pressed.take().is_some_and(|at| {
+                let moved = event.position - at;
+                f32::from(moved.x).hypot(moved.y.into()) < 4.
+            });
+            if clicked && let Some(row) = self.pointed_bone() {
+                self.pin_bone(row);
+            }
+            self.changed(cx);
+        }
+    }
+
+    fn scrub(&mut self, at: Point<Pixels>) {
+        let bounds = self.scrubber.get();
+        if let Some(playback) = &self.snapshot.playback
+            && bounds.size.width > px(0.)
+        {
+            let part = ((at.x - bounds.origin.x) / bounds.size.width).clamp(0., 1.);
+            self.send(Command::Seek(part * playback.duration));
+        }
+    }
+
+    // ------------------------------------------------------------ panes
+
+    fn size_of(&mut self, divider: Divider) -> &mut Option<f32> {
+        match divider {
+            Divider::Folders => &mut self.settings.folders_width,
+            Divider::Models => &mut self.settings.models_width,
+            Divider::ClipsHeight => &mut self.settings.clips_height,
+            Divider::ClipsWidth => &mut self.settings.clips_width,
+            Divider::RigWidth => &mut self.settings.rig_width,
+        }
+    }
+
+    fn pane_size(&self, divider: Divider) -> f32 {
+        match divider {
+            Divider::Folders => self.panes.folders,
+            Divider::Models => self.panes.models,
+            Divider::ClipsHeight => self.panes.clips_height,
+            Divider::ClipsWidth => self.panes.clips_width,
+            Divider::RigWidth => self.panes.rig,
+        }
+    }
+
+    /// Fits the panes into the window, leaving room for the model.
+    fn fit_panes(&self) -> Panes {
+        let s = &self.settings;
+        let bounds = self.body.get();
+        let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let fit = |size: f32, min: f32, max: f32| size.min(max).max(min).round();
+        let rig = if s.show_rig {
+            // A column for each model.
+            let wanted = 250. + 75. * self.guests.len() as f32;
+            fit(s.rig_width.unwrap_or(wanted), 200., width * 0.5)
+        } else {
+            0.
+        };
+        let (mut folders, mut models) = (0., 0.);
+        if !self.large {
+            if s.show_folders {
+                folders = fit(
+                    s.folders_width.unwrap_or(216.),
+                    150.,
+                    420f32.min(width * 0.4),
+                );
+            }
+            let wanted = s.models_width.unwrap_or((width - rig) * 0.29);
+            models = fit(wanted, 170., width - folders - rig - 300.);
+        }
+        let right = width - folders - models - rig;
+        Panes {
+            folders,
+            models,
+            right,
+            clips_height: fit(s.clips_height.unwrap_or(height * 0.38), 110., height - 190.),
+            clips_width: fit(s.clips_width.unwrap_or(310.), 210., right - 260.),
+            rig,
+            height,
+        }
+    }
+
+    /// The line between two panes, which can be dragged.
+    fn divider(&self, which: Divider, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = palette(cx);
+        let panes = self.panes;
+        let level = which == Divider::ClipsHeight;
+        let active = matches!(self.drag, Some(Drag::Divider(other, ..)) if other == which);
+        let at = match which {
+            Divider::Folders => panes.folders,
+            Divider::Models => panes.folders + panes.models,
+            Divider::ClipsWidth => panes.folders + panes.models + panes.right - panes.clips_width,
+            Divider::RigWidth => panes.folders + panes.models + panes.right,
+            Divider::ClipsHeight => panes.height - panes.clips_height,
+        };
+        const REACH: f32 = 5.;
+        let name = "divider";
+        let area = div()
+            .id((name, which as usize))
+            .group(name)
+            .absolute()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center();
+        let area = if level {
+            area.left(px(panes.folders + panes.models))
+                .right(px(panes.rig))
+                .top(px(at - REACH))
+                .h(px(REACH * 2.))
+                .cursor_row_resize()
+        } else {
+            area.top_0()
+                .bottom_0()
+                .left(px(at - REACH))
+                .w(px(REACH * 2.))
+                .cursor_col_resize()
+        };
+        let line = div()
+            .absolute()
+            .map(|line| {
+                if level {
+                    line.w_full().h(px(1.)).top(px(REACH))
+                } else {
+                    line.h_full().w(px(1.)).left(px(REACH))
+                }
+            })
+            .bg(if active { p.accent } else { p.line })
+            .group_hover(name, |line| line.bg(p.accent));
+        let grip = div()
+            .map(|grip| {
+                if level {
+                    grip.w(px(40.)).h(px(5.))
+                } else {
+                    grip.w(px(5.)).h(px(40.))
+                }
+            })
+            .rounded_full()
+            .bg(if active { p.accent } else { p.grip })
+            .group_hover(name, |grip| grip.bg(p.accent));
+        area.child(line).child(grip).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, event: &gpui_kit::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if event.click_count == 2 {
+                    *this.size_of(which) = None;
+                    this.changed(cx);
+                } else {
+                    let size = this.pane_size(which);
+                    this.drag = Some(Drag::Divider(which, event.position, size));
+                    cx.notify();
+                }
+            }),
+        )
+    }
+
+    fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
+        // Pressing the button already closed its menu: don't open it again.
+        let closed = self.just_closed.take().is_some_and(|(which, when)| {
+            which == menu && when.elapsed() < Duration::from_millis(400)
+        });
+        self.menu = (self.menu != Some(menu) && !closed).then_some(menu);
+        cx.notify();
+    }
+
+    fn with_actions(&self, root: Div, cx: &mut Context<Self>) -> Div {
+        root.on_action(cx.listener(|this, _: &NextClip, _, cx| this.step_clip(1, cx)))
+            .on_action(cx.listener(|this, _: &PreviousClip, _, cx| this.step_clip(-1, cx)))
+            .on_action(
+                cx.listener(|this, _: &NextModel, window, cx| this.step_model(1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &PreviousModel, window, cx| this.step_model(-1, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &TogglePlaying, _, cx| this.toggle_playing(cx)))
+            .on_action(cx.listener(|this, _: &FrameModel, _, _| this.send(Command::Frame)))
+            .on_action(cx.listener(|this, _: &LargeView, _, cx| this.toggle_large(cx)))
+            .on_action(cx.listener(|this, _: &ToggleClips, _, cx| this.toggle_clips(cx)))
+            .on_action(cx.listener(|this, _: &ToggleRig, _, cx| this.toggle_rig(cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleGrid, _, cx| this.draw_as(|d| d.grid = !d.grid, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleBones, _, cx| {
+                    this.draw_as(|d| d.bones = !d.bones, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleWire, _, cx| this.draw_as(|d| d.wire = !d.wire, cx)),
+            )
+            .on_action(cx.listener(|this, _: &ParentFolder, _, cx| this.go_up(cx)))
+            .on_action(cx.listener(|this, _: &OpenFolder, window, cx| {
+                this.ask_for_folder(Purpose::Open, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Rescan, _, cx| this.rescan(cx)))
+            .on_action(cx.listener(|this, _: &LeaveField, window, cx| {
+                this.menu = None;
+                this.focus.focus(window, cx);
+                cx.notify();
+            }))
+    }
+
+    /// The animations are below the model while the rig is beside it.
+    fn is_beside(&self) -> bool {
+        self.settings.clips_beside && !self.settings.show_rig
+    }
+
+    fn toggle_large(&mut self, cx: &mut Context<Self>) {
+        self.large = !self.large;
+        cx.notify();
+    }
+
+    fn toggle_clips(&mut self, cx: &mut Context<Self>) {
+        self.settings.show_clips = !self.settings.show_clips;
+        self.changed(cx);
+    }
+}
+
+/// The index `step` further on, going round at the ends.
+fn stepped(current: Option<usize>, step: isize, len: usize) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    Some(match current {
+        Some(i) => (i as isize + step).rem_euclid(len as isize) as usize,
+        None if step > 0 => 0,
+        None => last,
+    })
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette(cx);
+        self.frame += 1;
+        self.wanted.clear();
+        self.send_marks();
+        self.panes = self.fit_panes();
+        let panes = self.panes;
+        let s = &self.settings;
+        let (beside, clips) = (self.is_beside(), s.show_clips);
+        let ready = panes.height > 0.;
+        // Letters are for the search fields while one of them is in use.
+        let typing = [&self.find_model, &self.find_clip]
+            .into_iter()
+            .any(|field| field.focus_handle(cx).is_focused(window));
+
+        let mut dividers = Vec::new();
+        if !self.large {
+            if s.show_folders {
+                dividers.push(Divider::Folders);
+            }
+            dividers.push(Divider::Models);
+        }
+        if clips {
+            dividers.push(if beside {
+                Divider::ClipsWidth
+            } else {
+                Divider::ClipsHeight
+            });
+        }
+        if panes.rig > 0. {
+            dividers.push(Divider::RigWidth);
+        }
+        let dividers: Vec<_> = dividers
+            .into_iter()
+            .map(|which| self.divider(which, cx))
+            .collect();
+
+        let body = self.body.clone();
+        let measured = cx.entity().downgrade();
+        let after = cx.entity().downgrade();
+        let dragging = self.drag.is_some();
+
+        let right = div()
+            .flex()
+            .when(!beside, |right| right.flex_col())
+            .w(px(panes.right))
+            .h_full()
+            .child(self.stage(window, cx))
+            .when(clips, |right| {
+                let pane = self.clips_pane(window, cx);
+                right.child(if beside {
+                    div()
+                        .flex_none()
+                        .h_full()
+                        .w(px(panes.clips_width))
+                        .child(pane)
+                } else {
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .h(px(panes.clips_height))
+                        .child(pane)
+                })
+            });
+
+        let root = v_flex()
+            .key_context(if typing { "Typing" } else { "Viewer" })
+            .track_focus(&self.focus)
+            .size_full()
+            .bg(p.bg)
+            .text_color(p.text)
+            .text_size(px(13.))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.dropped(paths, window, cx)
+            }));
+        self.with_actions(root, cx)
+            .child(self.top_bar(cx))
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        canvas(
+                            move |bounds, window, cx| {
+                                if body.replace(bounds) != bounds {
+                                    let _ = measured.update(cx, |_, cx| cx.notify());
+                                    window.request_animation_frame();
+                                }
+                            },
+                            |_, _, _, _| (),
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .when(ready, |body| {
+                        body.when(panes.folders > 0., |body| {
+                            body.child(
+                                div()
+                                    .flex_none()
+                                    .h_full()
+                                    .w(px(panes.folders))
+                                    .child(self.folders_pane(cx)),
+                            )
+                        })
+                        .when(panes.models > 0., |body| {
+                            body.child(
+                                div()
+                                    .flex_none()
+                                    .h_full()
+                                    .w(px(panes.models))
+                                    .child(self.models_pane(cx)),
+                            )
+                        })
+                        .child(right)
+                        .when(panes.rig > 0., |body| {
+                            body.child(
+                                div()
+                                    .flex_none()
+                                    .h_full()
+                                    .w(px(panes.rig))
+                                    .child(self.bones_pane(cx)),
+                            )
+                        })
+                        .children(dividers)
+                    }),
+            )
+            .child(
+                // Painted last, when every row on screen has said what it needs.
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, cx| {
+                        let _ = after.update(cx, |this, _| this.ask_for_pictures());
+                        if dragging {
+                            follow_drag(after, window);
+                        }
+                    },
+                )
+                .absolute()
+                .size_0(),
+            )
+    }
+}
+
+/// Until the next paint, passes the window's mouse movements on to the workspace, so
+/// that a drag goes on outside of where it began.
+fn follow_drag(workspace: WeakEntity<Workspace>, window: &mut Window) {
+    let moved = workspace.clone();
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        if phase.capture() {
+            let _ = moved.update(cx, |this, cx| this.mouse_moved(event, cx));
+        }
+    });
+    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+        if phase.capture() {
+            let _ = workspace.update(cx, |this, cx| this.mouse_released(event, cx));
+        }
+    });
+}
+
+/// `animations/human`: enough of a path to tell folders apart.
+fn short_path(dir: &Path) -> String {
+    // The top folder, `/` or `C:\`, has no name of its own.
+    match dir.parent().and_then(Path::file_name) {
+        Some(parent) => format!("{}/{}", parent.to_string_lossy(), file_name(dir)),
+        _ => file_name(dir),
+    }
+}
+
+fn is_own(clip: &ClipId, model: Option<&PathBuf>) -> bool {
+    Some(&clip.file) == model
+}
+
+fn clip_note(clip: &ClipId, label: &str, model: Option<&PathBuf>) -> Option<String> {
+    let file = stem(&clip.file);
+    (file != label && !is_own(clip, model)).then_some(file)
 }

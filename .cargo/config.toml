@@ -1,6 +1,11 @@
-# gpui's shaders for Windows, compiled beforehand; see crates/qglb-gpui/windows/README.md.
+# gpui's shaders for Windows, compiled beforehand; see crates/qglb/windows/README.md.
 [env]
-GPUI_SHADERS_DIR = { value = "crates/qglb-gpui/windows/shaders", relative = true }
+GPUI_SHADERS_DIR = { value = "crates/qglb/windows/shaders", relative = true }
+# For the wasm module, where there is no C library. crates/fbx2glb-web/src/libc.rs has what
+# ufbx needs.
+CC_wasm32_unknown_unknown = "clang"
+AR_wasm32_unknown_unknown = "llvm-ar"
+CFLAGS_wasm32_unknown_unknown = "-DUFBX_NO_LIBC -DUFBX_NO_STDIO -O3"
 
 # Without this, qglb.exe only starts where Microsoft's C++ runtime is installed.
 [target.x86_64-pc-windows-msvc]

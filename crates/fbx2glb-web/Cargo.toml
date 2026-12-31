@@ -1,0 +1,15 @@
+[package]
+name = "fbx2glb-web"
+version = "0.1.0"
+edition = "2024"
+description = "fbx2glb for the browser"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+fbx2glb = { path = "../fbx2glb" }
+serde_json = "1"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+libm = "0.2"

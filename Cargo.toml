@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
-members = ["crates/qglb", "crates/qglb-gpui"]
+members = ["crates/qglb", "crates/fbx2glb", "crates/fbx2glb-web"]
+# So that `cargo run` and `cargo build` mean the app. The others need `-p` or `--workspace`.
+default-members = ["crates/qglb"]
 exclude = ["vendor"]
 
 [workspace.dependencies]
@@ -19,3 +21,11 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# For the wasm module, which visitors of a website have to download.
+[profile.web]
+inherits = "release"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
