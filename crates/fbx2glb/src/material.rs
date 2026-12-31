@@ -365,7 +365,7 @@ fn find_or_add(list: &mut Vec<Value>, value: Value) -> usize {
 }
 
 /// The end of a path from any system.
-fn last_part(path: &str) -> String {
+pub fn last_part(path: &str) -> String {
     path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
 }
 

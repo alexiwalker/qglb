@@ -147,6 +147,9 @@ impl Workspace {
     }
 
     pub(super) fn toggle_rig(&mut self, cx: &mut Context<Self>) {
+        if self.converting() {
+            return;
+        }
         self.settings.show_rig = !self.settings.show_rig;
         self.send(Command::Point(None));
         self.send_drawing();
@@ -235,7 +238,7 @@ impl Workspace {
 
     /// What the bone that is pointed out is called in each model.
     pub(super) fn bone_labels(&self) -> Vec<Option<(String, String, bool)>> {
-        let Some(row) = self.active_bone().filter(|_| self.settings.show_rig) else {
+        let Some(row) = self.active_bone().filter(|_| self.shows_rig()) else {
             return Vec::new();
         };
         let odd = self.comparing() && self.table.rows[row].odd;
@@ -265,7 +268,7 @@ impl Workspace {
     pub(super) fn send_marks(&mut self) {
         let active = self.active_bone();
         let marks: Vec<_> = (0..self.table.files.len())
-            .filter(|_| self.settings.show_rig)
+            .filter(|_| self.shows_rig())
             .map(|model| {
                 let bone = |row| self.table.bone(row, model);
                 let odd = |&row: &usize| self.comparing() && self.table.rows[row].odd;
@@ -288,7 +291,7 @@ impl Workspace {
     pub(super) fn follow_pointer(&mut self) {
         let pointed = self.pointed_bone();
         if pointed.is_some()
-            && self.settings.show_rig
+            && self.shows_rig()
             && let Some(at) = self
                 .bone_rows()
                 .iter()

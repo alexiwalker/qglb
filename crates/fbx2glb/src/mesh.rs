@@ -331,7 +331,7 @@ impl Converter<'_> {
 }
 
 /// 3ds Max once wrote this as a percentage, which the reader takes for "hidden".
-fn is_visible(node: &ufbx::Node) -> bool {
+pub fn is_visible(node: &ufbx::Node) -> bool {
     match ufbx::find_prop(&node.element.props, "Visibility") {
         Some(prop) => prop.value_vec4.x > 0.0 || prop.value_int > 0,
         None => node.visible,

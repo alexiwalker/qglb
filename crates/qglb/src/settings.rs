@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{bridge::Drawing, theme::Backdrop};
+use crate::{bridge::Drawing, convert::Choices, theme::Backdrop};
 
 /// A folder that animations are taken from.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -45,9 +45,12 @@ pub struct Settings {
     /// Sizes of the panes that have been dragged, in pixels.
     pub folders_width: Option<f32>,
     pub models_width: Option<f32>,
+    pub files_width: Option<f32>,
     pub clips_height: Option<f32>,
     pub clips_width: Option<f32>,
     pub rig_width: Option<f32>,
+
+    pub convert: Choices,
 
     pub drawing: Drawing,
     pub speed: f32,
@@ -78,9 +81,11 @@ impl Default for Settings {
             full_names: false,
             folders_width: None,
             models_width: None,
+            files_width: None,
             clips_height: None,
             clips_width: None,
             rig_width: None,
+            convert: Choices::default(),
             drawing: Drawing::default(),
             speed: 1.,
             looping: true,
@@ -94,16 +99,28 @@ fn file() -> Option<PathBuf> {
 
 /// Where we keep our own files.
 pub fn folder() -> Option<PathBuf> {
-    let (variable, fallback) = if cfg!(windows) {
-        ("APPDATA", "AppData/Roaming")
+    let config = if cfg!(windows) {
+        place("APPDATA", "AppData/Roaming")
     } else {
-        ("XDG_CONFIG_HOME", ".config")
+        place("XDG_CONFIG_HOME", ".config")
     };
-    let config = std::env::var_os(variable)
+    Some(config?.join("qglb"))
+}
+
+/// Where we keep what can be made again.
+pub fn cache() -> Option<PathBuf> {
+    if cfg!(windows) {
+        Some(place("LOCALAPPDATA", "AppData/Local")?.join("qglb/cache"))
+    } else {
+        Some(place("XDG_CACHE_HOME", ".cache")?.join("qglb"))
+    }
+}
+
+fn place(variable: &str, fallback: &str) -> Option<PathBuf> {
+    std::env::var_os(variable)
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
-        .or_else(|| Some(std::env::home_dir()?.join(fallback)))?;
-    Some(config.join("qglb"))
+        .or_else(|| Some(std::env::home_dir()?.join(fallback)))
 }
 
 impl Settings {

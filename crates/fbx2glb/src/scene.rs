@@ -32,6 +32,8 @@ pub struct Converter<'a> {
     pub numbers: HashMap<u32, usize>,
     /// The blend channels of each mesh node, in the order of its morph targets.
     pub morphs: Vec<(usize, Vec<u32>)>,
+    /// To leave out everything that can be seen.
+    pub bodiless: bool,
 }
 
 impl<'a> Converter<'a> {
@@ -55,6 +57,7 @@ impl<'a> Converter<'a> {
             warnings: Vec::new(),
             numbers: HashMap::new(),
             morphs: Vec::new(),
+            bodiless: false,
         }
     }
 
@@ -86,7 +89,11 @@ impl<'a> Converter<'a> {
 
         let mut nodes: Vec<Value> = order.iter().map(|node| self.node(node)).collect();
         for (number, node) in order.iter().enumerate() {
-            self.geometry(node, &mut nodes[number]);
+            if self.bodiless {
+                self.joints_only(node);
+            } else {
+                self.geometry(node, &mut nodes[number]);
+            }
         }
         match picks {
             None => self.animate(),
@@ -104,6 +111,9 @@ impl<'a> Converter<'a> {
         if self.skins_span(&tops) {
             nodes.push(json!({ "name": "Root", "children": tops }));
             tops = vec![nodes.len() - 1];
+        }
+        if self.bodiless {
+            self.skins.clear();
         }
         let (cameras, lights) = (self.scene.cameras.len(), self.scene.lights.len());
         if cameras + lights > 0 {
@@ -142,6 +152,39 @@ impl<'a> Converter<'a> {
             warnings: self.warnings,
             missing: self.missing,
         })
+    }
+
+    /// Notes what a skin would hang on, so that the nodes end up the same as with a body.
+    fn joints_only(&mut self, node: &ufbx::Node) {
+        let Some(mesh) = node.mesh.as_ref().filter(|_| crate::mesh::is_visible(node)) else {
+            return;
+        };
+        let Some(skin) = mesh.skin_deformers.first() else {
+            return;
+        };
+        let number = |node: &ufbx::Node| self.numbers.get(&node.element.typed_id).copied();
+        let slots: Vec<Option<usize>> = skin
+            .clusters
+            .iter()
+            .map(|cluster| number(cluster.bone_node.as_ref()?))
+            .collect();
+        let mut joints: Vec<usize> = slots.iter().copied().flatten().collect();
+        if joints.is_empty() {
+            return;
+        }
+        let hangs = |point: usize| {
+            skin.vertices.get(point).is_some_and(|vertex| {
+                let from = vertex.weight_begin as usize;
+                skin.weights.as_ref()[from..from + vertex.num_weights as usize]
+                    .iter()
+                    .any(|w| w.weight > 0.0 && slots[w.cluster_index as usize].is_some())
+            })
+        };
+        // Points that hang on nothing stay with the mesh itself.
+        if !(0..mesh.num_vertices).all(hangs) {
+            joints.extend(number(node));
+        }
+        self.skins.push(json!({ "joints": joints }));
     }
 
     /// Whether some skin has bones under more than one of these nodes.

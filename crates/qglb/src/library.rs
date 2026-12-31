@@ -36,6 +36,8 @@ pub const WAVE_STEPS: usize = 120;
 
 pub struct Clip {
     pub index: usize,
+    /// What the file calls it.
+    pub name: Option<String>,
     /// What to call it: its own name, or the file's if it is alone in there, since
     /// Mixamo for one gives every clip the same name.
     pub label: String,
@@ -57,6 +59,21 @@ pub struct ModelFile {
 }
 
 impl ModelFile {
+    /// A file that nothing is known about but where it is.
+    pub fn unread(path: PathBuf, bytes: u64) -> Self {
+        Self {
+            path,
+            bytes,
+            modified: None,
+            triangles: 0,
+            joints: 0,
+            clips: Vec::new(),
+            rig: Rig::default(),
+            ids: HashSet::new(),
+            by_tail: HashMap::new(),
+        }
+    }
+
     /// Whether there is anything to look at, rather than only animations.
     pub fn is_model(&self) -> bool {
         self.triangles > 0
@@ -160,11 +177,25 @@ pub fn natural(a: &str, b: &str) -> Ordering {
 #[derive(Default)]
 pub struct Library {
     files: BTreeMap<PathBuf, Arc<ModelFile>>,
+    /// Files that are shown but aren't in any opened folder.
+    kept: HashMap<PathBuf, Arc<ModelFile>>,
 }
 
 impl Library {
+    pub fn keep(&mut self, file: Arc<ModelFile>) {
+        self.kept.insert(file.path.clone(), file);
+    }
+
+    pub fn insert(&mut self, file: Arc<ModelFile>) {
+        self.files.insert(file.path.clone(), file);
+    }
+
+    pub fn forget(&mut self, path: &Path) {
+        self.files.remove(path);
+    }
+
     pub fn get(&self, path: &Path) -> Option<&Arc<ModelFile>> {
-        self.files.get(path)
+        self.files.get(path).or_else(|| self.kept.get(path))
     }
 
     /// The files in `dir`, with those of its subfolders if `deep`.
@@ -231,36 +262,7 @@ impl Library {
 /// Finds and reads every model file in `root`. Files in `known` that haven't changed
 /// are taken from there.
 pub fn search(root: &Path, known: &HashMap<PathBuf, Arc<ModelFile>>) -> Vec<Arc<ModelFile>> {
-    let mut paths = Vec::new();
-    let mut folders = vec![root.to_path_buf()];
-    let mut entries = 0;
-    while let Some(folder) = folders.pop() {
-        let Ok(read) = std::fs::read_dir(&folder) else {
-            continue;
-        };
-        for entry in read.flatten() {
-            entries += 1;
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            // `file_type` doesn't follow links, which could lead round in circles.
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if name.starts_with('.') {
-                continue;
-            }
-            if kind.is_dir() {
-                if name != "node_modules" && name != "target" {
-                    folders.push(entry.path());
-                }
-            } else if is_model_file(&entry.path()) {
-                paths.push(entry.path());
-            }
-        }
-        if entries > MAX_ENTRIES {
-            break;
-        }
-    }
+    let paths = find(root, is_model_file);
 
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism()
@@ -293,6 +295,41 @@ pub fn search(root: &Path, known: &HashMap<PathBuf, Arc<ModelFile>>) -> Vec<Arc<
             .flat_map(|worker| worker.join().unwrap_or_default())
             .collect()
     })
+}
+
+/// The files in a folder and those below it that are `wanted`.
+pub fn find(root: &Path, wanted: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut folders = vec![root.to_path_buf()];
+    let mut entries = 0;
+    while let Some(folder) = folders.pop() {
+        let Ok(read) = std::fs::read_dir(&folder) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            entries += 1;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // `file_type` doesn't follow links, which could lead round in circles.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            if kind.is_dir() {
+                if name != "node_modules" && name != "target" {
+                    folders.push(entry.path());
+                }
+            } else if wanted(&entry.path()) {
+                paths.push(entry.path());
+            }
+        }
+        if entries > MAX_ENTRIES {
+            break;
+        }
+    }
+    paths
 }
 
 /// The JSON of a `.gltf` or `.glb`, and the binary chunk of a `.glb` if `whole`.
@@ -349,7 +386,7 @@ pub fn read_document(path: &Path) -> Option<(gltf::Document, Vec<Vec<u8>>)> {
     complete.then_some((doc, buffers))
 }
 
-fn read_model(path: &Path, bytes: u64, modified: Option<SystemTime>) -> Option<ModelFile> {
+pub fn read_model(path: &Path, bytes: u64, modified: Option<SystemTime>) -> Option<ModelFile> {
     let (json, _) = read_parts(path, false)?;
     let doc = gltf::Gltf::from_slice_without_validation(&json).ok()?;
     let mut file = ModelFile {
@@ -443,6 +480,7 @@ fn read_model(path: &Path, bytes: u64, modified: Option<SystemTime>) -> Option<M
             let index = animation.index();
             file.clips.push(Clip {
                 index,
+                name: animation.name().map(str::to_string),
                 label: match animation.name() {
                     _ if alone => stem(path),
                     Some(name) => name.to_string(),

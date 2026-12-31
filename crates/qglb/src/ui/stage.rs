@@ -2,7 +2,7 @@
 
 use bevy::prelude::Vec2;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Point, ScrollDelta, ScrollEvent,
     StatefulInteractiveElement as _, Styled as _, Window,
     assets::IconName,
@@ -37,7 +37,11 @@ impl Workspace {
             .or_else(|| self.snapshot.error.clone())
             .or_else(|| self.message.clone())
             .or_else(|| self.snapshot.anim_error.clone());
-        let hint = if self.model.is_none() {
+        // A view of what was open in the viewer has no place in the converter.
+        let shown = self.model.is_some() || !self.converting();
+        let hint = if self.converting() && self.model.is_none() {
+            self.converter_hint()
+        } else if self.model.is_none() {
             Some("Choose a model on the left, or drop one here")
         } else if self.snapshot.loading && self.snapshot.error.is_none() {
             Some("Loading")
@@ -69,7 +73,7 @@ impl Workspace {
                         }
                     }))
                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
-                        if this.settings.show_rig && this.drag.is_none() {
+                        if this.shows_rig() && this.drag.is_none() {
                             this.point(Some(event.position));
                         }
                     }))
@@ -88,7 +92,11 @@ impl Workspace {
                     .child(
                         canvas(
                             move |bounds, _, _| measured.set(bounds),
-                            move |bounds, _, window, _| viewport.borrow_mut().paint(bounds, window),
+                            move |bounds, _, window, _| {
+                                if shown {
+                                    viewport.borrow_mut().paint(bounds, window)
+                                }
+                            },
                         )
                         .absolute()
                         .size_full(),
@@ -105,6 +113,7 @@ impl Workspace {
                     .children(self.captions(cx))
                     .children(self.labels(cx))
                     .child(self.stage_tools(cx))
+                    .children(self.missing_textures(error.is_some(), cx))
                     .children(error.map(|error| {
                         h_flex()
                             .id("message")
@@ -242,6 +251,10 @@ impl Workspace {
 
     /// The model's name and measurements.
     fn caption(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.converting() {
+            let (name, facts) = self.converter_caption()?;
+            return Some(caption(name, facts, cx));
+        }
         let path = self.model.as_ref()?;
         let mut facts = Vec::new();
         if let Some(file) = self.library.get(path) {
@@ -256,23 +269,7 @@ impl Workspace {
             }
             facts.push(bytes(file.bytes));
         }
-        let ink = ink(palette(cx));
-        Some(
-            v_flex()
-                .absolute()
-                .left(px(14.))
-                .top(px(9.))
-                .right(px(180.))
-                .text_color(ink)
-                .child(
-                    div()
-                        .text_size(px(16.))
-                        .font_weight(FontWeight::BOLD)
-                        .truncate()
-                        .child(stem(path)),
-                )
-                .child(div().opacity(0.7).truncate().child(facts.join(", "))),
-        )
+        Some(caption(stem(path), facts.join(", "), cx))
     }
 
     fn stage_tools(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -303,6 +300,11 @@ impl Workspace {
                     )
                     .children(view_menu),
             )
+            .when(!self.converting(), |tools| self.viewer_tools(tools, cx))
+    }
+
+    fn viewer_tools(&self, tools: Div, cx: &mut Context<Self>) -> Div {
+        tools
             .child(
                 tool(
                     "rig",
@@ -398,7 +400,12 @@ impl Workspace {
             .playback
             .clone()
             .filter(|playback| playback.clip == id);
-        let label = self.clips.label(&id).unwrap_or_else(|| stem(&id.file));
+        let label = if self.converting() {
+            self.converter_label()
+        } else {
+            self.clips.label(&id)
+        };
+        let label = label.unwrap_or_else(|| stem(&id.file));
         let (time, duration, running) =
             playback.map_or((0., 0., !self.paused), |p| (p.time, p.duration, p.running));
         let done = if duration > 0. { time / duration } else { 0. };
@@ -412,7 +419,7 @@ impl Workspace {
             this.send(Command::Speed(speed));
             this.changed(cx);
         }
-        let room = if self.settings.show_clips && self.is_beside() {
+        let room = if !self.converting() && self.settings.show_clips && self.is_beside() {
             self.panes.right - self.panes.clips_width
         } else {
             self.panes.right
@@ -535,6 +542,24 @@ impl Workspace {
                 ),
         )
     }
+}
+
+/// The name of what is on show, over the picture.
+fn caption(name: String, facts: String, cx: &gpui_kit::App) -> Div {
+    v_flex()
+        .absolute()
+        .left(px(14.))
+        .top(px(9.))
+        .right(px(180.))
+        .text_color(ink(palette(cx)))
+        .child(
+            div()
+                .text_size(px(16.))
+                .font_weight(FontWeight::BOLD)
+                .truncate()
+                .child(name),
+        )
+        .child(div().opacity(0.7).truncate().child(facts))
 }
 
 /// For text on the backdrop, where the theme's own text colour might not show.

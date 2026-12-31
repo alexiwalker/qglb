@@ -34,15 +34,17 @@ enum Row {
 impl Workspace {
     fn folder_row(&self, dir: PathBuf, depth: Option<usize>) -> Row {
         let (mut models, mut clip_files) = (0, 0);
-        for file in self.library.under(&dir, true) {
-            if file.is_model() {
+        let converting = self.converting();
+        for file in self.shelf().under(&dir, true) {
+            // All FBX files count, whatever is in them.
+            if file.is_model() || converting {
                 models += 1;
             } else if !file.clips.is_empty() {
                 clip_files += 1;
             }
         }
         let open = depth
-            .filter(|_| !self.library.folders(&dir).is_empty())
+            .filter(|_| !self.shelf().folders(&dir).is_empty())
             .map(|_| self.open_folders.contains(&dir));
         Row::Folder {
             dir,
@@ -56,7 +58,7 @@ impl Workspace {
     fn add_tree(&self, dir: PathBuf, depth: usize, rows: &mut Vec<Row>) {
         rows.push(self.folder_row(dir.clone(), Some(depth)));
         if self.open_folders.contains(&dir) {
-            for inner in self.library.folders(&dir) {
+            for inner in self.shelf().folders(&dir) {
                 self.add_tree(inner, depth + 1, rows);
             }
         }
@@ -144,7 +146,8 @@ impl Workspace {
         };
         let in_tree = depth.is_some();
         let current = in_tree && *dir == self.folder;
-        let used = self.settings.sources.iter().any(|s| s.dir == *dir);
+        let converting = self.converting();
+        let used = !converting && self.settings.sources.iter().any(|s| s.dir == *dir);
         let pinned = self.settings.pinned.contains(dir);
         let is_root = depth == Some(0);
         let parent = dir.parent().map(file_name).filter(|_| !in_tree);
@@ -162,23 +165,25 @@ impl Workspace {
             .bg(if current { p.selected } else { p.surface })
             .invisible()
             .group_hover(group, |actions| actions.visible())
-            .child(
-                small_tool(
-                    ("use", i),
-                    IconName::Film,
-                    if used {
-                        "Stop using these animations"
-                    } else {
-                        "Use the animations in this folder"
-                    },
-                    if used { p.accent } else { p.muted },
-                    cx,
+            .when(!converting, |actions| {
+                actions.child(
+                    small_tool(
+                        ("use", i),
+                        IconName::Film,
+                        if used {
+                            "Stop using these animations"
+                        } else {
+                            "Use the animations in this folder"
+                        },
+                        if used { p.accent } else { p.muted },
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.use_source(source.clone(), !used, cx);
+                    })),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.use_source(source.clone(), !used, cx);
-                })),
-            )
+            })
             .child(
                 small_tool(
                     ("pin", i),

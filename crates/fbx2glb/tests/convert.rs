@@ -204,3 +204,29 @@ fn textures_handed_over() {
     assert_eq!(model.summary().images, 1);
     assert_eq!(model.missing.len(), missing.len() - 1);
 }
+
+#[test]
+fn animations_without_the_body() {
+    for name in [
+        "animated_bone_scale.fbx",
+        "half_skinned.fbx",
+        "moved_skin.fbx",
+    ] {
+        let source = Source::open(&file(name)).unwrap();
+        let picks: Vec<Pick> = (0..source.clips().len())
+            .map(|clip| Pick {
+                source: &source,
+                clip,
+                name: source.clips()[clip].title.clone(),
+            })
+            .collect();
+        let whole = merge(&source, &picks).unwrap();
+        let bare = fbx2glb::animations(&source, &picks).unwrap();
+        let (a, b) = (whole.summary(), bare.summary());
+        assert_eq!((b.meshes, b.joints, b.images), (0, 0, 0), "{name}");
+        assert_eq!((a.nodes, a.animations), (b.nodes, b.animations), "{name}");
+        assert_eq!(whole.json()["scenes"], bare.json()["scenes"], "{name}");
+        let glb = bare.to_bytes(Format::Glb).unwrap();
+        gltf::Gltf::from_slice(&glb).unwrap();
+    }
+}

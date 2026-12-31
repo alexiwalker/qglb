@@ -2,6 +2,7 @@
 
 mod bones;
 mod clips;
+mod convert;
 mod folders;
 mod models;
 mod parts;
@@ -39,6 +40,7 @@ use crate::{
     bridge::{
         ClipId, Command, Fit, Marks, PICTURE_SIZE, Picture, PictureId, PictureJob, Shared, Snapshot,
     },
+    convert::{What, is_fbx},
     library::{self, Clip, Library, ModelFile, Wave, file_name, is_model_file, stem},
     rig::{self, Adaptation, Pairing, Relation},
     settings::{Settings, Source},
@@ -46,6 +48,7 @@ use crate::{
     viewport::Viewport,
 };
 use clips::ClipLists;
+use convert::Converter;
 use parts::palette;
 
 gpui_kit::actions!(
@@ -104,6 +107,8 @@ pub enum Menu {
     View,
     Theme,
     Sources,
+    /// Where the converter saves to.
+    Destination,
     Compare,
     /// The bones to choose from, in a row and a column of the rig.
     Pair(usize, usize),
@@ -150,6 +155,8 @@ struct Panes {
     clips_width: f32,
     rig: f32,
     height: f32,
+    /// What the converter is to make.
+    make: f32,
 }
 
 struct Kept {
@@ -162,6 +169,10 @@ struct Kept {
 enum Purpose {
     Open,
     Animations,
+    /// To save converted files to.
+    Destination,
+    /// For what FBX files refer to.
+    Textures,
 }
 
 /// By the clip's file and the model's.
@@ -236,6 +247,8 @@ pub struct Workspace {
     panes: Panes,
     message: Option<String>,
 
+    converter: Converter,
+
     folders_scroll: VirtualListScrollHandle,
     models_scroll: VirtualListScrollHandle,
     clips_scroll: VirtualListScrollHandle,
@@ -281,7 +294,8 @@ impl Workspace {
                 .step(4.)
                 .default_value(settings.card)
         });
-        let subscriptions = vec![
+        let converter = Converter::new(settings.convert.folder.clone(), window, cx);
+        let mut subscriptions = vec![
             cx.subscribe(&find_model, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.list_models(cx);
@@ -306,6 +320,8 @@ impl Workspace {
                 async {}
             }),
         ];
+
+        subscriptions.extend(converter.subscriptions(cx));
 
         // Folders may have gone since the last run.
         settings.roots.retain(|dir| dir.is_dir());
@@ -376,6 +392,7 @@ impl Workspace {
             scrubber: Default::default(),
             panes: Panes::default(),
             message: None,
+            converter,
             folders_scroll: VirtualListScrollHandle::new(),
             models_scroll: VirtualListScrollHandle::new(),
             clips_scroll: VirtualListScrollHandle::new(),
@@ -430,8 +447,8 @@ impl Workspace {
 
     fn send_drawing(&self) {
         let mut drawing = self.settings.drawing;
-        drawing.bones |= self.settings.show_rig;
-        drawing.body = !self.hide_body || !self.settings.show_rig;
+        drawing.bones |= self.shows_rig();
+        drawing.body = !self.hide_body || !self.shows_rig();
         self.send(Command::Drawing(drawing));
     }
 
@@ -590,7 +607,7 @@ impl Workspace {
             .under(root, true)
             .any(|file| !file.clips.is_empty());
         let models = self.library.under(root, true).any(|file| file.is_model());
-        if then.is_some() {
+        if then.is_some() && !self.converting() {
             self.message = match then {
                 Some(Purpose::Animations) if !clips => {
                     Some(format!("There are no animations in {}.", file_name(root)))
@@ -607,8 +624,11 @@ impl Workspace {
             }
         }
         self.list_models(cx);
-        self.list_clips(cx);
-        self.start_a_clip(true);
+        // The converter's model has clips of its own.
+        if !self.converting() {
+            self.list_clips(cx);
+            self.start_a_clip(true);
+        }
     }
 
     /// Opens a folder, adding it to the tree if it isn't in there yet.
@@ -627,13 +647,17 @@ impl Workspace {
         if then != Some(Purpose::Animations) {
             self.go(dir.clone(), cx);
         }
-        self.search(dir, then, cx);
+        self.search(dir.clone(), then, cx);
+        if self.converting() {
+            self.scan(dir, cx);
+        }
         self.save();
     }
 
     fn close_root(&mut self, root: &Path, cx: &mut Context<Self>) {
         self.settings.roots.retain(|dir| dir != root);
         self.library.remove(root);
+        self.close_scan(root);
         self.settings.sources.retain(|s| !s.dir.starts_with(root));
         if self.folder.starts_with(root)
             && let Some(first) = self.settings.roots.first().cloned()
@@ -641,7 +665,10 @@ impl Workspace {
             self.go(first, cx);
         }
         self.list_models(cx);
-        self.list_clips(cx);
+        if !self.converting() {
+            self.list_clips(cx);
+        }
+        self.refresh_converter(cx);
         self.changed(cx);
     }
 
@@ -668,6 +695,7 @@ impl Workspace {
             .base_handle()
             .set_offset(Point::default());
         self.list_models(cx);
+        self.refresh_converter(cx);
         self.changed(cx);
     }
 
@@ -702,6 +730,9 @@ impl Workspace {
 
     fn rescan(&mut self, cx: &mut Context<Self>) {
         for root in self.settings.roots.clone() {
+            if self.converting() {
+                self.scan(root.clone(), cx);
+            }
             self.search(root, None, cx);
         }
     }
@@ -720,7 +751,11 @@ impl Workspace {
                 match answer {
                     Ok(Ok(Some(paths))) => {
                         if let Some(dir) = paths.into_iter().next() {
-                            this.open_folder(dir, Some(purpose), cx);
+                            match purpose {
+                                Purpose::Destination => this.save_to(dir, cx),
+                                Purpose::Textures => this.find_textures(dir, cx),
+                                _ => this.open_folder(dir, Some(purpose), cx),
+                            }
                         }
                     }
                     Ok(Err(error)) => {
@@ -736,18 +771,28 @@ impl Workspace {
     }
 
     fn dropped(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        let fbx = paths.paths().iter().filter(|path| is_fbx(path));
+        let fbx: Vec<_> = fbx.cloned().collect();
+        if !fbx.is_empty() {
+            self.drop_fbx(fbx, window, cx);
+            return;
+        }
         let Some(path) = paths.paths().first().cloned() else {
             return;
         };
         if path.is_dir() {
             self.open_folder(path, Some(Purpose::Open), cx);
         } else if is_model_file(&path) {
+            self.open_converter(false, window, cx);
             if let Some(parent) = path.parent() {
                 self.open_folder(parent.to_path_buf(), Some(Purpose::Open), cx);
             }
             self.open_model(path, window, cx);
         } else {
-            self.message = Some(format!("{} isn't a .glb or .gltf file.", file_name(&path)));
+            self.message = Some(format!(
+                "{} isn't a .glb, .gltf or .fbx file.",
+                file_name(&path)
+            ));
             cx.notify();
         }
     }
@@ -932,7 +977,11 @@ impl Workspace {
             None => {
                 self.resting = false;
                 self.paused = false;
-                if let Some(clip) = self.pick_clip(self.clip.as_ref()) {
+                if self.converting() {
+                    if let Some(clip) = self.clip.clone() {
+                        self.play(clip, false);
+                    }
+                } else if let Some(clip) = self.pick_clip(self.clip.as_ref()) {
                     self.play(clip, false);
                 }
             }
@@ -948,6 +997,10 @@ impl Workspace {
     }
 
     fn step_model(&mut self, step: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.converting() {
+            self.step_file(step, cx);
+            return;
+        }
         let current = self
             .models
             .iter()
@@ -962,6 +1015,10 @@ impl Workspace {
     }
 
     fn step_clip(&mut self, step: isize, cx: &mut Context<Self>) {
+        if self.converting() {
+            self.step_line(step, cx);
+            return;
+        }
         let ids: Vec<_> = self
             .clips
             .all()
@@ -1011,6 +1068,13 @@ impl Workspace {
 
     /// The fastest movement in any clip on the list, which sets the scale for all.
     fn top_speed(&self) -> f32 {
+        if self.converting() {
+            let waves = self.waves.values().flatten();
+            return waves
+                .flat_map(|waves| waves.values())
+                .map(|wave| wave.top)
+                .fold(0., f32::max);
+        }
         self.clips
             .all()
             .filter_map(|clip| {
@@ -1096,6 +1160,7 @@ impl Workspace {
     fn size_of(&mut self, divider: Divider) -> &mut Option<f32> {
         match divider {
             Divider::Folders => &mut self.settings.folders_width,
+            Divider::Models if self.converting() => &mut self.settings.files_width,
             Divider::Models => &mut self.settings.models_width,
             Divider::ClipsHeight => &mut self.settings.clips_height,
             Divider::ClipsWidth => &mut self.settings.clips_width,
@@ -1119,6 +1184,9 @@ impl Workspace {
         let bounds = self.body.get();
         let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
         let fit = |size: f32, min: f32, max: f32| size.min(max).max(min).round();
+        if self.converting() {
+            return self.fit_converter(width, height);
+        }
         let rig = if s.show_rig {
             // A column for each model.
             let wanted = 250. + 75. * self.guests.len() as f32;
@@ -1147,6 +1215,43 @@ impl Workspace {
             clips_width: fit(s.clips_width.unwrap_or(310.), 210., right - 260.),
             rig,
             height,
+            make: 0.,
+        }
+    }
+
+    fn fit_converter(&self, width: f32, height: f32) -> Panes {
+        let s = &self.settings;
+        let fit = |size: f32, min: f32, max: f32| size.min(max).max(min).round();
+        const MAKE: f32 = 316.;
+        // A small window has room for either the folders or a view worth its name.
+        let folders = if s.show_folders && width >= 1000. {
+            fit(
+                s.folders_width.unwrap_or(196.),
+                150.,
+                420f32.min(width * 0.25),
+            )
+        } else {
+            0.
+        };
+        let models = fit(
+            s.files_width.unwrap_or(width * 0.19),
+            170.,
+            width - folders - MAKE - 300.,
+        );
+        let clips_height = if s.convert.what == What::Model {
+            84.
+        } else {
+            fit(s.clips_height.unwrap_or(height * 0.42), 110., height - 190.)
+        };
+        Panes {
+            folders,
+            models,
+            right: (width - folders - models - MAKE).max(0.),
+            clips_height,
+            clips_width: 0.,
+            rig: 0.,
+            height,
+            make: MAKE,
         }
     }
 
@@ -1175,7 +1280,7 @@ impl Workspace {
             .justify_center();
         let area = if level {
             area.left(px(panes.folders + panes.models))
-                .right(px(panes.rig))
+                .right(px(panes.rig + panes.make))
                 .top(px(at - REACH))
                 .h(px(REACH * 2.))
                 .cursor_row_resize()
@@ -1272,15 +1377,25 @@ impl Workspace {
 
     /// The animations are below the model while the rig is beside it.
     fn is_beside(&self) -> bool {
-        self.settings.clips_beside && !self.settings.show_rig
+        self.settings.clips_beside && !self.settings.show_rig && !self.converting()
+    }
+
+    fn shows_rig(&self) -> bool {
+        self.settings.show_rig && !self.converting()
     }
 
     fn toggle_large(&mut self, cx: &mut Context<Self>) {
+        if self.converting() {
+            return;
+        }
         self.large = !self.large;
         cx.notify();
     }
 
     fn toggle_clips(&mut self, cx: &mut Context<Self>) {
+        if self.converting() {
+            return;
+        }
         self.settings.show_clips = !self.settings.show_clips;
         self.changed(cx);
     }
@@ -1305,21 +1420,23 @@ impl Render for Workspace {
         self.panes = self.fit_panes();
         let panes = self.panes;
         let s = &self.settings;
-        let (beside, clips) = (self.is_beside(), s.show_clips);
+        let converting = self.converting();
+        let (beside, clips) = (self.is_beside(), s.show_clips || converting);
         let ready = panes.height > 0.;
         // Letters are for the search fields while one of them is in use.
         let typing = [&self.find_model, &self.find_clip]
             .into_iter()
+            .chain(self.converter.fields())
             .any(|field| field.focus_handle(cx).is_focused(window));
 
         let mut dividers = Vec::new();
-        if !self.large {
-            if s.show_folders {
+        if panes.models > 0. {
+            if panes.folders > 0. {
                 dividers.push(Divider::Folders);
             }
             dividers.push(Divider::Models);
         }
-        if clips {
+        if clips && !(converting && s.convert.what == What::Model) {
             dividers.push(if beside {
                 Divider::ClipsWidth
             } else {
@@ -1346,7 +1463,11 @@ impl Render for Workspace {
             .h_full()
             .child(self.stage(window, cx))
             .when(clips, |right| {
-                let pane = self.clips_pane(window, cx);
+                let pane = if converting {
+                    self.takes_pane(cx).into_any_element()
+                } else {
+                    self.clips_pane(window, cx).into_any_element()
+                };
                 right.child(if beside {
                     div()
                         .flex_none()
@@ -1361,6 +1482,15 @@ impl Render for Workspace {
                         .child(pane)
                 })
             });
+
+        let list = (panes.models > 0.).then(|| {
+            if converting {
+                self.files_pane(cx).into_any_element()
+            } else {
+                self.models_pane(cx).into_any_element()
+            }
+        });
+        let make = converting.then(|| self.make_pane(window, cx).into_any_element());
 
         let root = v_flex()
             .key_context(if typing { "Typing" } else { "Viewer" })
@@ -1405,16 +1535,17 @@ impl Render for Workspace {
                                     .child(self.folders_pane(cx)),
                             )
                         })
-                        .when(panes.models > 0., |body| {
-                            body.child(
-                                div()
-                                    .flex_none()
-                                    .h_full()
-                                    .w(px(panes.models))
-                                    .child(self.models_pane(cx)),
-                            )
-                        })
+                        .children(
+                            list.map(|list| {
+                                div().flex_none().h_full().w(px(panes.models)).child(list)
+                            }),
+                        )
                         .child(right)
+                        .children(
+                            make.map(|make| {
+                                div().flex_none().h_full().w(px(panes.make)).child(make)
+                            }),
+                        )
                         .when(panes.rig > 0., |body| {
                             body.child(
                                 div()

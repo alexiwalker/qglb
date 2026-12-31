@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use crate::{Error, Model, animation, load, scene::Converter};
@@ -15,6 +16,26 @@ pub struct Source {
     pub(crate) folder: Option<PathBuf>,
     pub(crate) files: HashMap<String, Vec<u8>>,
     clips: Vec<Clip>,
+    outline: OnceLock<Outline>,
+}
+
+/// What of a file decides whether its animations go with a model. Small enough to keep
+/// for many files, unlike a whole [`Source`].
+#[derive(Clone, Debug, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Outline {
+    /// All nodes. Those that don't count as bones have no name.
+    pub bones: Vec<Bone>,
+    /// For each clip, which of the nodes it moves.
+    pub moved: Vec<Vec<u32>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Bone {
+    pub name: String,
+    pub parent: Option<u32>,
+    pub at: [f64; 3],
 }
 
 /// An animation in a file.
@@ -69,6 +90,7 @@ impl Source {
             folder: None,
             files: HashMap::new(),
             clips,
+            outline: OnceLock::new(),
         })
     }
 
@@ -86,24 +108,174 @@ impl Source {
         self.scene.meshes.iter().any(|mesh| mesh.num_triangles > 0)
     }
 
+    /// The names of the textures that aren't inside the file.
+    pub fn textures(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .scene
+            .textures
+            .iter()
+            .filter(|texture| texture.content.is_empty() && !texture.filename.is_empty())
+            .map(|texture| crate::material::last_part(&texture.filename))
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    }
+
+    /// How many nodes hang below each other at most.
+    pub fn depth(&self) -> usize {
+        let nodes = self.scene.nodes.iter();
+        nodes
+            .map(|node| node.node_depth as usize)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub fn outline(&self) -> &Outline {
+        self.outline.get_or_init(|| Outline {
+            bones: bones(&self.scene),
+            moved: self
+                .scene
+                .anim_stacks
+                .iter()
+                .map(|stack| animation::moved(&self.scene, stack))
+                .collect(),
+        })
+    }
+
     /// How well a clip of this file goes with the model of another.
     pub fn fit(&self, clip: usize, model: &Source) -> Fit {
-        let moved = animation::moved(&self.scene, &self.scene.anim_stacks[clip]);
-        let pairing = Pairing::new(&self.scene, &model.scene);
+        self.outline().fit(clip, model.outline())
+    }
+}
+
+impl Outline {
+    /// The same as [`Source::fit`].
+    pub fn fit(&self, clip: usize, model: &Outline) -> Fit {
+        let moved = self.moved.get(clip).map_or(&[][..], Vec::as_slice);
+        let pairs = Pairs::new(&self.bones, &model.bones);
         Fit {
             matched: moved
                 .iter()
-                .filter(|node| pairing.bones.contains_key(node))
+                .filter(|&&node| pairs.ids.contains_key(&node))
                 .count(),
             total: moved.len(),
-            same_build: pairing.same_build,
+            same_build: pairs.same_build(),
         }
+    }
+}
+
+fn bones(scene: &ufbx::Scene) -> Vec<Bone> {
+    let nodes = scene.nodes.iter();
+    nodes
+        .map(|node| Bone {
+            name: if node.is_root || node.is_scale_helper {
+                String::new()
+            } else {
+                node.element.name.to_string()
+            },
+            parent: node.parent.as_ref().map(|parent| parent.element.typed_id),
+            at: {
+                let m = &node.node_to_world;
+                [m.m03, m.m13, m.m23]
+            },
+        })
+        .collect()
+}
+
+/// Which bones of two files have the same names.
+struct Pairs {
+    /// From the animation's node to the model's.
+    ids: HashMap<u32, u32>,
+    /// Between bones that belong together in both files: how long that is in the
+    /// animation's, in the model's, and how much that differs.
+    short: f64,
+    long: f64,
+    off: f64,
+}
+
+impl Pairs {
+    fn new(clip: &[Bone], model: &[Bone]) -> Self {
+        let mut exact: HashMap<&str, u32> = HashMap::new();
+        let mut loose: HashMap<String, u32> = HashMap::new();
+        fn named(bones: &[Bone]) -> impl Iterator<Item = (u32, &Bone)> {
+            (0..).zip(bones).filter(|(_, bone)| !bone.name.is_empty())
+        }
+        for (id, bone) in named(model) {
+            exact.entry(&bone.name).or_insert(id);
+            loose.entry(bare(&bone.name)).or_insert(id);
+        }
+        let mut taken = HashSet::new();
+        let mut ids: HashMap<u32, u32> = HashMap::new();
+        for pass in [true, false] {
+            for (id, bone) in named(clip) {
+                let partner = if pass {
+                    exact.get(&*bone.name)
+                } else {
+                    loose.get(&bare(&bone.name))
+                };
+                if let Some(&partner) = partner
+                    && !ids.contains_key(&id)
+                    && taken.insert(partner)
+                {
+                    ids.insert(id, partner);
+                }
+            }
+        }
+
+        let theirs: HashSet<u32> = ids.values().copied().collect();
+        let above = |bones: &[Bone], id: u32, counts: &dyn Fn(u32) -> bool| {
+            let mut next = bones[id as usize].parent;
+            while let Some(id) = next {
+                if counts(id) {
+                    break;
+                }
+                next = bones[id as usize].parent;
+            }
+            next
+        };
+        let distance = |bones: &[Bone], a: u32, b: u32| {
+            let (a, b) = (bones[a as usize].at, bones[b as usize].at);
+            let d = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+            d.iter().map(|v| v * v).sum::<f64>().sqrt()
+        };
+        let (mut short, mut long, mut off) = (0.0, 0.0, 0.0);
+        for (&a, &b) in &ids {
+            let above_a = above(clip, a, &|id| ids.contains_key(&id));
+            let above_b = above(model, b, &|id| theirs.contains(&id));
+            if let (Some(x), Some(y)) = (above_a, above_b)
+                && ids[&x] == y
+            {
+                let (one, other) = (distance(clip, a, x), distance(model, b, y));
+                short += one;
+                long += other;
+                off += (one - other).abs();
+            }
+        }
+        Self {
+            ids,
+            short,
+            long,
+            off,
+        }
+    }
+
+    fn same_build(&self) -> bool {
+        self.off <= self.short * 0.02
     }
 }
 
 /// Converts the model of one file, with the given animations and no others.
 pub fn merge(model: &Source, picks: &[Pick]) -> Result<Model, Error> {
     Converter::new(&model.scene, model.folder.as_deref(), &model.files).run(Some((model, picks)))
+}
+
+/// The same without the body: the bones of a file, and animations for them. For use on
+/// other models with these bones.
+pub fn animations(bones: &Source, picks: &[Pick]) -> Result<Model, Error> {
+    let mut converter = Converter::new(&bones.scene, None, &bones.files);
+    converter.bodiless = true;
+    converter.run(Some((bones, picks)))
 }
 
 fn list(file: &str, scene: &ufbx::Scene) -> Vec<Clip> {
@@ -209,37 +381,13 @@ pub(crate) struct Pairing {
 
 impl Pairing {
     pub fn new(clip: &ufbx::Scene, model: &ufbx::Scene) -> Self {
-        let mut exact: HashMap<&str, u32> = HashMap::new();
-        let mut loose: HashMap<String, u32> = HashMap::new();
-        let named = |node: &ufbx::Node| {
-            !node.is_root && !node.is_scale_helper && !node.element.name.is_empty()
-        };
-        for node in model.nodes.iter().filter(|node| named(node)) {
-            let id = node.element.typed_id;
-            exact.entry(&node.element.name).or_insert(id);
-            loose.entry(bare(&node.element.name)).or_insert(id);
-        }
-        let mut taken = HashSet::new();
-        let mut ids: HashMap<u32, u32> = HashMap::new();
-        for pass in [true, false] {
-            for node in clip.nodes.iter().filter(|node| named(node)) {
-                let id = node.element.typed_id;
-                let partner = if pass {
-                    exact.get(&*node.element.name)
-                } else {
-                    loose.get(&bare(&node.element.name))
-                };
-                if let Some(&partner) = partner
-                    && !ids.contains_key(&id)
-                    && taken.insert(partner)
-                {
-                    ids.insert(id, partner);
-                }
-            }
-        }
+        let pairs = Pairs::new(&bones(clip), &bones(model));
+        let same_build = pairs.same_build();
+        let Pairs {
+            ids, short, long, ..
+        } = pairs;
 
         let theirs: HashSet<u32> = ids.values().copied().collect();
-        let (mut long, mut short, mut off) = (0.0, 0.0, 0.0);
         let mut bones = HashMap::new();
         for (&id, &partner) in &ids {
             let (a, b) = (&clip.nodes[id as usize], &model.nodes[partner as usize]);
@@ -250,12 +398,6 @@ impl Pairing {
                 (None, None) => true,
                 _ => false,
             };
-            if let (Some(x), Some(y), true) = (above_a, above_b, paired) {
-                let (one, other) = (distance(a, x), distance(b, y));
-                short += one;
-                long += other;
-                off += (one - other).abs();
-            }
             // Where both hang on the same bone directly, there is nothing to shift.
             let shift = if paired {
                 let from = space(a, above_a);
@@ -290,7 +432,7 @@ impl Pairing {
         }
         Self {
             bones,
-            same_build: off <= short * 0.02,
+            same_build,
             scale: stride(clip, model, &ids).unwrap_or(if short > 1e-6 && long > 1e-6 {
                 long / short
             } else {

@@ -8,6 +8,7 @@
 mod animation;
 mod bridge;
 mod camera;
+mod convert;
 mod copy;
 mod engine;
 mod guests;
@@ -41,22 +42,26 @@ icon_assets!(
         Bone,
         Box,
         Camera,
+        Check,
         ChevronDown,
         ChevronLeft,
         ChevronRight,
         Contrast,
         Eye,
         EyeOff,
+        File,
         Film,
         Folder,
         LayoutGrid,
         Lightbulb,
         Link,
         Maximize,
+        Minus,
         PanelBottom,
         PanelLeft,
         PanelRight,
         Pause,
+        Pencil,
         Pin,
         Play,
         Plus,
@@ -65,6 +70,7 @@ icon_assets!(
         Rows3,
         Search,
         Square,
+        TriangleAlert,
         Unlink,
         X
     ]

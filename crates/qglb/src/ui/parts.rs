@@ -139,6 +139,46 @@ pub fn switch(id: impl Into<ElementId>, label: &'static str, on: bool, cx: &App)
         )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ticked {
+    No,
+    Yes,
+    /// Some of what it stands for.
+    Partly,
+}
+
+impl From<bool> for Ticked {
+    fn from(on: bool) -> Self {
+        if on { Self::Yes } else { Self::No }
+    }
+}
+
+/// A box to tick.
+pub fn tick(id: impl Into<ElementId>, state: Ticked, cx: &App) -> Stateful<Div> {
+    let p = palette(cx);
+    let on = state != Ticked::No;
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(17.))
+        .rounded(px(5.))
+        .border_1()
+        .cursor(CursorStyle::PointingHand)
+        .border_color(if on { p.accent } else { p.muted })
+        .when(on, |tick| {
+            let name = if state == Ticked::Partly {
+                IconName::Minus
+            } else {
+                IconName::Check
+            };
+            tick.bg(p.accent).child(icon(name, 13., p.on_accent))
+        })
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+}
+
 /// A row of choices, one of which is on.
 pub fn choices<T: Copy + PartialEq + 'static>(
     id: &'static str,

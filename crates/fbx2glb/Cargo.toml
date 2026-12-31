@@ -7,6 +7,7 @@ description = "Converts FBX files to glTF, as .glb or .gltf"
 [dependencies]
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp", "tiff", "gif", "webp", "dds"] }
+serde = { version = "1", features = ["derive"], optional = true }
 serde_json = "1"
 ufbx = "0.11.8"
 

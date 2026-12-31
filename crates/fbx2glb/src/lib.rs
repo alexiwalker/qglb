@@ -21,7 +21,7 @@ use std::{
 };
 
 use base64::Engine as _;
-pub use merge::{Clip, Fit, Pick, Source, merge};
+pub use merge::{Bone, Clip, Fit, Outline, Pick, Source, animations, merge};
 use serde_json::Value;
 
 #[derive(Debug)]

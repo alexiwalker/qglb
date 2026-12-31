@@ -53,6 +53,7 @@ impl Workspace {
                         this.changed(cx);
                     })),
                 )
+                .child(self.mode_choice(cx))
                 .child(
                     bordered("open", cx)
                         .child(icon(IconName::Folder, 16., p.text))
@@ -68,12 +69,13 @@ impl Workspace {
                 .child(
                     switch("deep", "Include subfolders", self.settings.deep, cx)
                         .flex_none()
-                        .tip("Show models from every folder inside this one")
+                        .tip("List what is in every folder inside this one")
                         .in_title_bar()
                         .on_click(cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
                             this.settings.deep = !this.settings.deep;
                             this.list_models(cx);
+                            this.refresh_converter(cx);
                             this.changed(cx);
                         })),
                 )
@@ -100,6 +102,41 @@ impl Workspace {
         )
     }
 
+    /// Whether to look at models or to convert FBX files.
+    fn mode_choice(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let p = palette(cx);
+        let modes = [
+            (false, "Viewer", "Look at GLB and glTF models"),
+            (true, "Converter", "Make GLB or glTF files from FBX"),
+        ];
+        let modes = modes.map(|(converter, label, tip)| {
+            let on = self.converting() == converter;
+            press(label, cx)
+                .h(px(26.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .text_color(if on { p.text } else { p.muted })
+                .when(on, |mode| mode.bg(p.selected))
+                .child(label)
+                .tip(tip)
+                .in_title_bar()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.open_converter(converter, window, cx);
+                }))
+        });
+        h_flex()
+            .flex_none()
+            .h(px(32.))
+            .p(px(2.))
+            .gap(px(1.))
+            .rounded(px(8.))
+            .bg(p.well)
+            .border_1()
+            .border_color(p.line)
+            .children(modes)
+    }
+
     fn path_field(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = palette(cx);
         let folder = self.folder.clone();
@@ -112,7 +149,7 @@ impl Workspace {
         steps.reverse();
         let last = steps.len() - 1;
         let can_go_up = last > 0;
-        let inside = self.library.folders(&folder);
+        let inside = self.shelf().folders(&folder);
         let pinned = self.settings.pinned.contains(&folder);
 
         let segments = steps.into_iter().enumerate().flat_map(|(i, dir)| {
@@ -211,7 +248,7 @@ impl Workspace {
                 )
             })
             .child(div().flex_1())
-            .when(self.searching > 0, |path| {
+            .when(self.searching > 0 && !self.converting(), |path| {
                 path.child(quiet("Reading", cx).flex_none().px(px(8.)))
             })
             .child(
