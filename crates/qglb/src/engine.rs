@@ -14,7 +14,6 @@ use bevy::{
     animation::ActiveAnimation,
     app::{AnimationSystems, PluginsState, TerminalCtrlCHandlerPlugin},
     asset::UnapprovedPathMode,
-    audio::AudioPlugin,
     camera::{ManualTextureViewHandle, RenderTarget, visibility::RenderLayers},
     gltf::Gltf,
     log::LogPlugin,
@@ -28,7 +27,6 @@ use bevy::{
         texture::{ManualTextureView, ManualTextureViews},
     },
     window::ExitCondition,
-    winit::WinitPlugin,
 };
 use gpui_wgpu::{WgpuContext, wgpu};
 
@@ -130,12 +128,9 @@ fn build(creation: RenderCreation) -> App {
             })
             // main.rs has set that up already.
             .disable::<LogPlugin>()
-            // gpui owns the window and the event loop.
-            .disable::<WinitPlugin>()
             .disable::<TerminalCtrlCHandlerPlugin>()
             // A frame must be on the GPU queue by the time `App::update` returns.
-            .disable::<PipelinedRenderingPlugin>()
-            .disable::<AudioPlugin>(),
+            .disable::<PipelinedRenderingPlugin>(),
     )
     .init_resource::<Viewer>()
     .init_resource::<ModelAnim>()

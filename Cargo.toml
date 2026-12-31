@@ -6,7 +6,28 @@ default-members = ["crates/qglb"]
 exclude = ["vendor"]
 
 [workspace.dependencies]
-bevy = "0.20.1"
+# Only what drawing glTF files takes; the default features add a UI, sound, input and more.
+bevy = { version = "0.20.1", default-features = false, features = [
+    "async_executor",
+    "bevy_curve",
+    "bevy_gizmos_render",
+    "bevy_gltf",
+    "bevy_log",
+    "bevy_mikktspace",
+    "bevy_pbr",
+    "bevy_window",
+    "gltf_animation",
+    "jpeg",
+    "ktx2",
+    "morph_animation",
+    "multi_threaded",
+    "png",
+    "reflect_auto_register",
+    "std",
+    "tonemapping_luts",
+    "webp",
+    "zstd_rust",
+] }
 # Same version bevy_gltf uses; parses glTF JSON for the background animation scan.
 gltf = { version = "1.4.1", default-features = false, features = ["names"] }
 
@@ -25,6 +46,17 @@ opt-level = 3
 # For the wasm module, which visitors of a website have to download.
 [profile.web]
 inherits = "release"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# The smallest qglb, for slower builds: `cargo build --profile small`. crates/qglb/build.rs
+# adds linker options. With `panic = "abort"` a bug that would otherwise only fail one FBX
+# file (`guard` in convert.rs) or stop the 3D view closes the app.
+[profile.small]
+inherits = "release"
+opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
